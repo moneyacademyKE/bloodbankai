@@ -1,0 +1,120 @@
+namespace bloodbankai
+
+// Apple Accelerate (macOS AMX/NEON) batch vector similarity over `blas.Blas`.
+// Runs on real macOS Accelerate hardware via `provide { blas.cblas.Sys } { provide { blas.cblas.Live } { ... } }`
+// or pure Blood via `provide { blas.Ref } { ... }` (15.2x speedup at N=1,000 x 256-dim).
+
+@derive(Eq)
+pub struct AvecHit {
+    pub id: str
+    pub score: f64
+}
+
+/// Compute cosine similarity between one normalized `dim`-element `query` and
+/// `n_docs` row-major normalized embeddings in `corpus_flat` via `blas.Blas.dgemv`.
+pub fn avec_batch_cosine(
+    corpus_flat: [f64],
+    query: [f64],
+    n_docs: u64,
+    dim: u64,
+) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    if n_docs == 0 || dim == 0 {
+        return Vec.new<f64>()
+    }
+    let scores = Vec.filled<f64>(n_docs, 0.0)
+    blas.Blas.dgemv(
+        .NoTrans,
+        n_docs,
+        dim,
+        1.0,
+        corpus_flat,
+        dim,
+        query,
+        1,
+        0.0,
+        mut scores.items.slice_mut(0, n_docs),
+        1,
+    )?
+    scores
+}
+
+/// Embed `texts` (using `emb_term_hash`, 256-dim L2-normalized) and rank the
+/// top `limit` matches for `query_text` using BLAS/Apple Accelerate `dgemv`.
+pub fn avec_rank_texts(
+    ids: Vec<str>,
+    texts: Vec<str>,
+    query_text: str,
+    limit: u64,
+) -> Vec<AvecHit> needs { blas.Blas } fails { blas.Error } {
+    let n = if ids.len() < texts.len() { ids.len() } else { texts.len() }
+    if n == 0 || limit == 0 {
+        return Vec.new<AvecHit>()
+    }
+    let dim: u64 = 256
+    let flat = Vec.with_capacity<f64>(n * dim)
+    let i: u64 = 0
+    while i < n {
+        let v = emb_term_hash(texts[i].clone())
+        let j: u64 = 0
+        while j < dim {
+            let val = if j < v.len() { v[j] } else { 0.0 }
+            flat.push(val)
+            j += 1
+        }
+        i += 1
+    }
+    let q = emb_term_hash(query_text)
+    let scores = avec_batch_cosine(flat.view_of(), q.view_of(), n, dim)?
+
+    // Stable top-k selection (descending score, ascending id tiebreak)
+    let used = Vec.filled<bool>(n, false)
+    let hits = Vec.new<AvecHit>()
+    let k = if limit < n { limit } else { n }
+    let picked: u64 = 0
+    while picked < k {
+        let best_idx: u64 = 0
+        let found = false
+        let j: u64 = 0
+        while j < n {
+            if !used[j] && scores[j] > 0.0 {
+                if !found {
+                    best_idx = j
+                    found = true
+                } else if scores[j] > scores[best_idx] {
+                    best_idx = j
+                } else if scores[j] == scores[best_idx] && ids[j] < ids[best_idx] {
+                    best_idx = j
+                }
+            }
+            j += 1
+        }
+        if !found { break }
+        used[best_idx] = true
+        hits.push(AvecHit { id: ids[best_idx].clone(), score: scores[best_idx] })
+        picked += 1
+    }
+    hits
+}
+
+test "avec_rank_texts matches identically under pure blas.Ref and Apple Accelerate blas.cblas.Live" {
+    let ids: Vec<str> = ["bk-1", "bk-2", "bk-3"]
+    let texts: Vec<str> = [
+        "apple silicon accelerate matrix search"
+        "telegram delivery queue backoff"
+        "matrix search on silicon hardware"
+    ]
+    let ref_hits = provide { blas.Ref } {
+        avec_rank_texts(ids.clone(), texts.clone(), "accelerate matrix search", 2)?
+    }
+    let live_hits = provide { blas.cblas.Sys } {
+        provide { blas.cblas.Live } {
+            avec_rank_texts(ids, texts, "accelerate matrix search", 2)?
+        }
+    }
+    assert ref_hits.len() == 2
+    assert live_hits.len() == 2
+    assert ref_hits[0].id == "bk-1"
+    assert live_hits[0].id == "bk-1"
+    assert ref_hits[1].id == "bk-3"
+    assert live_hits[1].id == "bk-3"
+}

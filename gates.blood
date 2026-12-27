@@ -1,0 +1,1704 @@
+namespace bloodbankai
+
+// Gate policy, signed gate facts, the gate lifecycle records and the local
+// gate service — ported from:
+//   bankai/src/bankai/gates/policy.gleam
+//   bankai/src/bankai/gates/facts.gleam
+//   bankai/src/bankai/gates/service.gleam
+//   bankai/src/bankai/gate_wisp/store.gleam
+//
+// Deliberate divergences from the Gleam originals, each because the Blood side
+// makes the dependency unnecessary or the failure unreachable:
+//   * No Ed25519 FFI and no per-workspace key files. A gate fact is a
+//     `bloodunison.Evidence` record (HMAC), admitted by `bloodunison.keys_admit`
+//     over a `TrustPolicy` the caller holds — the same key lifecycle
+//     `sync.blood` owns. Verification never reads a file and never trusts an
+//     issuer as a side effect.
+//   * No clock. Every verb takes an explicit `now` nanosecond timestamp, so the
+//     policy decision stays pure and replayable.
+//   * No Mnesia. The gate *head* is a task document in `blooddb_store`, and a
+//     head-preserving transition is one compare-and-swap there. Gate audits,
+//     stored facts and wisp archives are values the caller threads
+//     (`Vec<...>`): `blooddb_store`'s public surface owns task documents only,
+//     and a second durable seam for audit rows belongs to the store owner, not
+//     to a half-store faked here.
+//   * One `gate_GateError` shape instead of Gleam's bare `String`, plus
+//     `bloodunison.trust_refusal_name` for trust decisions — the same machine
+//     names `sync.blood` reports.
+//   * `gate_evaluate` returns a struct (`gate_Evaluation`) and
+//     `gate_evaluate_json` renders it. The gate preview inside the evaluation
+//     is named explicitly rather than re-embedding the whole gate document.
+
+// ── deterministic ordering ─────────────────────────────────────────────────
+
+/// Byte-wise lexicographic string order (locale-independent, byte-exact).
+priv fn gate_str_cmp(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+        i += 1
+    }
+    if a.len() < b.len() {
+        .Less
+    } else {
+        if a.len() > b.len() { .Greater } else { .Equal }
+    }
+}
+
+/// The module's one error, for failures that are not trust refusals.
+pub struct gate_GateError {
+    pub message: str
+}
+
+pub fn gate_err(message: str) -> gate_GateError {
+    gate_GateError { message: message.clone() }
+}
+
+// ── gate policy state machine (gates/policy.gleam) ─────────────────────────
+
+@derive(Eq)
+pub enum GatePolicyState {
+    OpenByResolution
+    OpenByTimer
+    OpenByFact
+    PendingManual
+    PendingTimer
+    PendingFact
+}
+
+/// Stable machine name of a policy state — the value an operator's CLI prints.
+pub fn gate_policy_name(s: GatePolicyState) -> str {
+    match s {
+        GatePolicyState.OpenByResolution => "resolved"
+        GatePolicyState.OpenByTimer => "timer_open"
+        GatePolicyState.OpenByFact => "fact_open"
+        GatePolicyState.PendingManual => "manual_pending"
+        GatePolicyState.PendingTimer => "timer_pending"
+        GatePolicyState.PendingFact => "fact_pending"
+    }
+}
+
+pub fn gate_policy_is_open(s: GatePolicyState) -> bool {
+    match s {
+        GatePolicyState.OpenByResolution => true
+        GatePolicyState.OpenByTimer => true
+        GatePolicyState.OpenByFact => true
+        _ => false
+    }
+}
+
+pub fn gate_policy_reasons(s: GatePolicyState) -> Vec<str> {
+    match s {
+        GatePolicyState.OpenByResolution => ["resolved"]
+        GatePolicyState.OpenByTimer => ["timer_due"]
+        GatePolicyState.OpenByFact => ["signed_fact_satisfied"]
+        GatePolicyState.PendingManual => ["manual_resolution_required"]
+        GatePolicyState.PendingTimer => ["timer_not_due"]
+        GatePolicyState.PendingFact => ["valid_signed_fact_required"]
+    }
+}
+
+/// The precedence is the whole decision: a resolution outranks a due timer, a
+/// due timer outranks a signed fact, and a non-gate task is never open.
+pub fn gate_policy_state(
+    gate: Task,
+    stored_fact_satisfied: bool,
+    now: i64
+) -> GatePolicyState {
+    if gate.kind == TaskKind.Gate {
+        if gate.gate_satisfied {
+            return GatePolicyState.OpenByResolution
+        }
+        if gate.gate_due is .Some(due) {
+            if due <= now {
+                return GatePolicyState.OpenByTimer
+            }
+        }
+        if stored_fact_satisfied {
+            return GatePolicyState.OpenByFact
+        }
+        if gate.gate_due is .Some(_) {
+            return GatePolicyState.PendingTimer
+        }
+        GatePolicyState.PendingManual
+    } else {
+        GatePolicyState.PendingFact
+    }
+}
+
+/// A copy of `task` with `gate_satisfied` set and its content hash recomputed,
+/// so the preview can never carry a stale content address.
+pub fn gate_with_flag(task: Task, satisfied: bool, updated_at: i64) -> Task {
+    let draft = Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task.status.clone()
+        assignee: task.assignee.clone()
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: updated_at
+        relationships: task.relationships.clone()
+        labels: task.labels.clone()
+        content_hash: can_empty_hash()
+        parent_id: task.parent_id.clone()
+        kind: task.kind.clone()
+        defer_until: task.defer_until
+        closure_reason: task.closure_reason.clone()
+        gate_due: task.gate_due
+        gate_satisfied: satisfied
+        claim_lease_expires_at: task.claim_lease_expires_at
+    }
+    can_rehash(draft)
+}
+
+/// A copy of `task` with a new `updated_at`, every other field untouched.
+pub fn gate_touch_task(task: Task, updated_at: i64) -> Task {
+    let satisfied = task.gate_satisfied
+    gate_with_flag(task, satisfied, updated_at)
+}
+
+/// Tasks that wait on a gate: a blocking relation whose target is the gate.
+/// Ordered by id so the waiter list never reshuffles between reads.
+pub fn gate_waiters(gate_id: str, tasks: Vec<Task>) -> Vec<Task> {
+    let out = Vec.new<Task>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(task) {
+            let waiting = false
+            let j: u64 = 0
+            while j < task.relationships.len() {
+                if task.relationships.get_cloned(j) is .Some(rel) {
+                    if rel.target_id == gate_id {
+                        if gph_is_blocking_relation(rel.relation.clone()) {
+                            waiting = true
+                        }
+                    }
+                }
+                j += 1
+            }
+            if waiting {
+                out.push(task)
+            }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => gate_str_cmp(a.id.clone(), b.id.clone()) }
+    out
+}
+
+/// The task set with `gate` replaced by its resolved preview — the world a
+/// waiter would see if the gate were satisfied now.
+pub fn gate_preview_tasks(gate: Task, tasks: Vec<Task>) -> Vec<Task> {
+    let updated_at = gate.updated_at
+    let preview = gate_with_flag(gate.clone(), true, updated_at)
+    let out = Vec.with_capacity<Task>(tasks.len())
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(task) {
+            if task.id == gate.id {
+                out.push(preview.clone())
+            } else {
+                out.push(task)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct gate_WaiterView {
+    pub task_id: str
+    pub title: str
+    pub status: str
+    pub ready_if_resolved: bool
+}
+
+@derive(std.Json)
+pub struct gate_Evaluation {
+    pub gate_id: str
+    pub title: str
+    pub open: bool
+    pub state: str
+    pub reasons: Vec<str>
+    pub waiters: Vec<gate_WaiterView>
+}
+
+/// The policy evaluation an operator reads: the state, its reasons, and every
+/// waiter with whether it would be ready once this gate resolves.
+pub fn gate_evaluate(
+    gate: Task,
+    tasks: Vec<Task>,
+    stored_fact_satisfied: bool,
+    now: i64
+) -> gate_Evaluation {
+    let state = gate_policy_state(gate.clone(), stored_fact_satisfied, now)
+    let waiter_tasks = gate_waiters(gate.id.clone(), tasks.clone())
+    let preview = gate_preview_tasks(gate.clone(), tasks)
+    let waiters = Vec.with_capacity<gate_WaiterView>(waiter_tasks.len())
+    let i: u64 = 0
+    while i < waiter_tasks.len() {
+        if waiter_tasks.get_cloned(i) is .Some(task) {
+            waiters.push(gate_WaiterView {
+                task_id: task.id.clone()
+                title: task.title.clone()
+                status: task_status_name(task.status.clone())
+                ready_if_resolved: gph_task_is_ready(task, preview.clone(), now)
+            })
+        }
+        i += 1
+    }
+    gate_Evaluation {
+        gate_id: gate.id.clone()
+        title: gate.title.clone()
+        open: gate_policy_is_open(state.clone())
+        state: gate_policy_name(state.clone())
+        reasons: gate_policy_reasons(state)
+        waiters: waiters
+    }
+}
+
+pub fn gate_evaluate_json(
+    gate: Task,
+    tasks: Vec<Task>,
+    stored_fact_satisfied: bool,
+    now: i64
+) -> str {
+    std.json.encode(gate_evaluate(gate, tasks, stored_fact_satisfied, now))
+}
+
+// ── signed gate facts (gates/facts.gleam) ──────────────────────────────────
+
+/// Domain separator. A fact's evidence subject is `<domain>:<gate_id>`, so a
+/// signature minted for anything else can never satisfy a gate.
+pub const gate_fact_domain: str = "bankai-gate-fact-v1"
+
+/// The only gate-fact state accepted by this protocol version.
+pub const gate_fact_state: str = "satisfied"
+
+/// The subject a gate fact signs.
+pub fn gate_fact_subject(gate_id: str) -> str {
+    "${gate_fact_domain}:${gate_id}"
+}
+
+/// The complete signed value exchanged between workspaces.
+@derive(Eq)
+pub struct gate_Fact {
+    pub gate_id: str
+    pub state: str
+    pub observed_at: i64
+    pub expires_at: i64
+    pub author: str
+    pub signature: str
+}
+
+/// Payload carried inside the evidence record: `<observed_at>:<expires_at>`.
+pub fn gate_fact_payload(observed_at: i64, expires_at: i64) -> str {
+    "${observed_at}:${expires_at}"
+}
+
+/// Sign all gate-fact fields with an explicit signer. Pure: the signer's secret
+/// is the caller's, never read out of a workspace directory.
+pub fn gate_fact_sign(
+    signer: bloodunison.Signer,
+    gate_id: str,
+    observed_at: i64,
+    expires_at: i64
+) -> bloodunison.Evidence {
+    bloodunison.sign(
+        signer,
+        gate_fact_subject(gate_id),
+        bloodunison.Kind.Io,
+        gate_fact_state,
+        gate_fact_payload(observed_at, expires_at),
+        observed_at
+    )
+}
+
+/// Wire encoding of a gate fact: the canonical bloodunison evidence record.
+pub fn gate_fact_encode(evidence: bloodunison.Evidence) -> str {
+    bloodunison.serialize(evidence)
+}
+
+/// Check the domain, the state and the payload of one evidence record and
+/// project it onto the gate-fact shape. The signature is not checked here.
+pub fn gate_fact_from_evidence(evidence: bloodunison.Evidence) -> Result<gate_Fact, str> {
+    let prefix = "${gate_fact_domain}:"
+    if !evidence.subject.starts_with(prefix) {
+        return .Err("evidence subject is not a gate fact")
+    }
+    match evidence.kind {
+        bloodunison.Kind.Io => ()
+        _ => return .Err("gate fact evidence must be kind io")
+    }
+    if evidence.verdict != gate_fact_state {
+        return .Err("satisfied gate fact state required")
+    }
+    let off = prefix.len()
+    let gate_id = evidence.subject[off..evidence.subject.len()].clone()
+    if gate_id.is_empty() {
+        return .Err("gate fact names no gate")
+    }
+    let parts = evidence.payload.split(":")
+    if parts.len() != 2 {
+        return .Err("gate fact payload must be observed_at:expires_at")
+    }
+    let observed_at = std.num.parse_i64(parts[0].clone()) catch {
+        _ => return .Err("gate fact observed_at is not a timestamp")
+    }
+    let expires_at = std.num.parse_i64(parts[1].clone()) catch {
+        _ => return .Err("gate fact expires_at is not a timestamp")
+    }
+    .Ok(gate_Fact {
+        gate_id: gate_id
+        state: gate_fact_state
+        observed_at: observed_at
+        expires_at: expires_at
+        author: evidence.signer.clone()
+        signature: evidence.signature.clone()
+    })
+}
+
+/// Decode a wire text into a gate fact without trusting it.
+pub fn gate_fact_decode(text: str) -> Result<gate_Fact, str> {
+    let evidence = bloodunison.parse(text) catch {
+        bloodunison.EvidenceParseError { .. } => return .Err("gate fact decode failed")
+    }
+    gate_fact_from_evidence(evidence)
+}
+
+/// Verify domain separation, expected gate and issuer, trust and revocation,
+/// validity times, and the HMAC signature. Intentionally does not mark the
+/// signature as seen — replay marking belongs to the caller's transaction.
+pub fn gate_fact_verify(
+    pol: bloodunison.TrustPolicy,
+    text: str,
+    expected_gate_id: str,
+    expected_issuer: str,
+    now: i64
+) -> Result<gate_Fact, str> {
+    let evidence = bloodunison.parse(text) catch {
+        bloodunison.EvidenceParseError { .. } => return .Err("gate fact decode failed")
+    }
+    let fact = gate_fact_from_evidence(evidence.clone())?
+    if fact.gate_id != expected_gate_id {
+        return .Err("gate fact is for gate ${fact.gate_id}, not ${expected_gate_id}")
+    }
+    if fact.author != expected_issuer {
+        return .Err("gate fact author ${fact.author} is not issuer ${expected_issuer}")
+    }
+    let admitted = match bloodunison.keys_admit(pol.keys.view_of(), fact.author.clone(), now) {
+        .Ok(key) => key
+        .Err(refusal) => return .Err(bloodunison.trust_refusal_name(refusal))
+    }
+    if !bloodunison.verify(admitted.signer, evidence) {
+        return .Err("signature_mismatch:${fact.author}")
+    }
+    if fact.expires_at <= fact.observed_at {
+        return .Err("gate fact expires_at must be after observed_at")
+    }
+    if fact.observed_at > now {
+        return .Err("gate fact is not yet observed")
+    }
+    if now >= fact.expires_at {
+        return .Err("gate fact has expired")
+    }
+    .Ok(fact)
+}
+
+@derive(Copy)
+pub struct gate_KeyStatus {
+    pub admits: bool
+    pub revoked: bool
+}
+
+/// Current admissibility at an explicit evaluation timestamp, plus whether the
+/// key carries an explicit revocation tombstone. Two answers, because "expired"
+/// and "revoked on purpose" are different operator stories.
+pub fn gate_issuer_status(
+    pol: bloodunison.TrustPolicy,
+    issuer: str,
+    now: i64
+) -> gate_KeyStatus {
+    let revoked = false
+    let i: u64 = 0
+    while i < pol.keys.len() {
+        if pol.keys.get_cloned(i) is .Some(key) {
+            if key.signer.id == issuer {
+                if key.state == bloodunison.KeyState.Revoked {
+                    revoked = true
+                }
+            }
+        }
+        i += 1
+    }
+    gate_KeyStatus {
+        admits: bloodunison.keys_admit(pol.keys.view_of(), issuer, now).is_ok()
+        revoked: revoked
+    }
+}
+
+// ── gate lifecycle records (gate_wisp/store.gleam) ─────────────────────────
+
+/// One audit row: an operator- or fact-driven gate transition. `sequence` is
+/// the ledger-wide counter, so a row's position is a fact about the row.
+@derive(Eq)
+pub struct gate_GateAudit {
+    pub sequence: i64
+    pub gate_id: str
+    pub action: str
+    pub actor: str
+    pub reason: str
+    pub resolved_hash: str
+    pub at: i64
+}
+
+/// One verified fact as stored: the signature is the replay marker, the wire
+/// text is the proof, and `sequence` ties it to the ingest audit row.
+@derive(Eq)
+pub struct gate_StoredFact {
+    pub sequence: i64
+    pub gate_id: str
+    pub signature: str
+    pub issuer: str
+    pub state: str
+    pub observed_at: i64
+    pub expires_at: i64
+    pub wire: str
+}
+
+/// One wisp archive row: a wisp that was created, promoted or burned, with the
+/// exact task document it carried at the time.
+@derive(Eq)
+pub struct gate_WispArchive {
+    pub sequence: i64
+    pub wisp_id: str
+    pub action: str
+    pub actor: str
+    pub reason: str
+    pub task_hash: str
+    pub task_json: str
+    pub at: i64
+}
+
+/// A wisp to burn: its id and the head hash the caller last saw, so a burn is
+/// refused when the wisp moved underneath it.
+@derive(Eq)
+pub struct gate_WispRow {
+    pub wisp_id: str
+    pub expected_hash: str
+}
+
+/// The whole gate ledger a workspace threads: audit rows, stored facts and
+/// wisp archives under one shared sequence counter. One value is one
+/// workspace's gate history — Bankai split these across Mnesia tables, Blood
+/// keeps them in one value so a transition and its audit move together.
+@derive(Eq)
+pub struct gate_Ledger {
+    pub sequence: i64
+    pub audits: Vec<gate_GateAudit>
+    pub facts: Vec<gate_StoredFact>
+    pub archives: Vec<gate_WispArchive>
+}
+
+pub fn gate_empty_ledger() -> gate_Ledger {
+    gate_Ledger { sequence: 0, audits: [], facts: [], archives: [] }
+}
+
+/// The hex head of a gate document — the token a compare-and-swap compares.
+pub fn gate_head_hash(task: Task) -> str {
+    bloodunison.hash_to_hex(task.content_hash)
+}
+
+/// Compare the head the caller read with the head it is writing against.
+/// Refusing here is the whole point: a gate transition is only honest against
+/// the exact document it was decided on.
+priv fn gate_cas(task: Task, expected_hash: str) -> Result<(), gate_GateError> {
+    let found = gate_head_hash(task)
+    if found == expected_hash {
+        .Ok(())
+    } else {
+        .Err(gate_err("gate head moved: expected ${expected_hash}, found ${found}"))
+    }
+}
+
+pub fn gate_audit_row(
+    sequence: i64,
+    gate_id: str,
+    action: str,
+    actor: str,
+    reason: str,
+    resolved_hash: str,
+    at: i64
+) -> gate_GateAudit {
+    gate_GateAudit {
+        sequence: sequence
+        gate_id: gate_id.clone()
+        action: action.clone()
+        actor: actor.clone()
+        reason: reason.clone()
+        resolved_hash: resolved_hash.clone()
+        at: at
+    }
+}
+
+/// Append one audit row; returns the new ledger and the row's sequence.
+priv fn gate_push_audit(
+    ledger: gate_Ledger,
+    gate_id: str,
+    action: str,
+    actor: str,
+    reason: str,
+    resolved_hash: str,
+    at: i64
+) -> (gate_Ledger, i64) {
+    let seq = ledger.sequence + 1
+    let audits = ledger.audits.clone()
+    audits.push(gate_audit_row(seq, gate_id, action, actor, reason, resolved_hash, at))
+    (gate_Ledger {
+        sequence: seq
+        audits: audits
+        facts: ledger.facts.clone()
+        archives: ledger.archives.clone()
+    }, seq)
+}
+
+/// Record an operator resolution of a gate against the head the caller read.
+pub fn gate_resolve_gate(
+    ledger: gate_Ledger,
+    gate: Task,
+    expected_hash: str,
+    new_hash: str,
+    action: str,
+    actor: str,
+    reason: str,
+    at: i64
+) -> Result<(gate_Ledger, i64), gate_GateError> {
+    gate_cas(gate, expected_hash)?
+    .Ok(gate_push_audit(
+        ledger,
+        gate.id.clone(),
+        action,
+        actor,
+        reason,
+        new_hash,
+        at
+    ))
+}
+
+/// The audit rows of one gate, in sequence order.
+pub fn gate_gate_audits(ledger: gate_Ledger, gate_id: str) -> Vec<gate_GateAudit> {
+    let out = Vec.new<gate_GateAudit>()
+    let i: u64 = 0
+    while i < ledger.audits.len() {
+        if ledger.audits.get_cloned(i) is .Some(row) {
+            if row.gate_id == gate_id {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn gate_fact_sequence(
+    ledger: gate_Ledger,
+    gate_id: str,
+    signature: str
+) -> Option<i64> {
+    let i: u64 = 0
+    while i < ledger.facts.len() {
+        if ledger.facts.get_cloned(i) is .Some(row) {
+            if row.gate_id == gate_id && row.signature == signature {
+                return .Some(row.sequence)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Store a verified fact. The signature is the replay marker: a second ingest
+/// of the same signature appends nothing and reports the original sequence,
+/// so a replayed wire cannot inflate the ledger.
+pub fn gate_apply_verified_fact(
+    ledger: gate_Ledger,
+    gate: Task,
+    expected_hash: str,
+    fact: gate_Fact,
+    wire: str,
+    reason: str,
+    at: i64
+) -> Result<(gate_Ledger, bool, i64), gate_GateError> {
+    gate_cas(gate, expected_hash)?
+    if gate_fact_sequence(ledger.clone(), gate.id.clone(), fact.signature.clone()) is .Some(seen) {
+        return .Ok((ledger.clone(), false, seen))
+    }
+    let seq = ledger.sequence + 1
+    let facts = ledger.facts.clone()
+    facts.push(gate_StoredFact {
+        sequence: seq
+        gate_id: gate.id.clone()
+        signature: fact.signature.clone()
+        issuer: fact.author.clone()
+        state: fact.state.clone()
+        observed_at: fact.observed_at
+        expires_at: fact.expires_at
+        wire: wire.clone()
+    })
+    let audits = ledger.audits.clone()
+    audits.push(gate_audit_row(
+        seq,
+        gate.id.clone(),
+        "fact_ingested",
+        fact.author.clone(),
+        reason,
+        gate_head_hash(gate),
+        at
+    ))
+    .Ok((gate_Ledger {
+        sequence: seq
+        audits: audits
+        facts: facts
+        archives: ledger.archives.clone()
+    }, true, seq))
+}
+
+/// Facts of one gate that are inside their own validity window at `now`.
+pub fn gate_valid_facts(ledger: gate_Ledger, gate_id: str, now: i64) -> Vec<gate_StoredFact> {
+    let out = Vec.new<gate_StoredFact>()
+    let i: u64 = 0
+    while i < ledger.facts.len() {
+        if ledger.facts.get_cloned(i) is .Some(row) {
+            let live = row.gate_id == gate_id
+                && row.state == gate_fact_state
+                && row.observed_at < row.expires_at
+                && row.observed_at <= now
+                && now < row.expires_at
+            if live {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Valid facts whose issuer is admitted and not revoked at `now`. Trust is
+/// consulted per fact, never assumed from the fact's own claim.
+pub fn gate_active_facts(
+    ledger: gate_Ledger,
+    gate_id: str,
+    pol: bloodunison.TrustPolicy,
+    now: i64
+) -> Vec<gate_StoredFact> {
+    let valid = gate_valid_facts(ledger, gate_id, now)
+    let out = Vec.new<gate_StoredFact>()
+    let i: u64 = 0
+    while i < valid.len() {
+        if valid.get_cloned(i) is .Some(row) {
+            let status = gate_issuer_status(pol, row.issuer.clone(), now)
+            if status.admits && !status.revoked {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ── wisp lifecycle archive ─────────────────────────────────────────────────
+
+priv fn gate_wisp_row(
+    sequence: i64,
+    wisp_id: str,
+    action: str,
+    actor: str,
+    reason: str,
+    task: Task,
+    at: i64
+) -> gate_WispArchive {
+    gate_WispArchive {
+        sequence: sequence
+        wisp_id: wisp_id.clone()
+        action: action.clone()
+        actor: actor.clone()
+        reason: reason.clone()
+        task_hash: gate_head_hash(task.clone())
+        task_json: std.json.encode(bdb_task_to_dto(task))
+        at: at
+    }
+}
+
+/// A wisp's expiry is the task document's own `defer_until`. Bankai kept a
+/// second metadata table for it; the task document already carries the field,
+/// so a second copy could only disagree with it.
+pub fn gate_wisp_expiry(wisp: Task) -> Option<i64> {
+    wisp.defer_until
+}
+
+pub fn gate_create_wisp(
+    ledger: gate_Ledger,
+    wisp_id: str,
+    task: Task,
+    actor: str,
+    at: i64
+) -> (gate_Ledger, i64) {
+    let seq = ledger.sequence + 1
+    let reason = match gate_wisp_expiry(task.clone()) {
+        .Some(due) => "expires_at:${due}"
+        .None => "no_expiry"
+    }
+    let archives = ledger.archives.clone()
+    archives.push(gate_wisp_row(seq, wisp_id, "created", actor, reason, task, at))
+    (gate_Ledger {
+        sequence: seq
+        audits: ledger.audits.clone()
+        facts: ledger.facts.clone()
+        archives: archives
+    }, seq)
+}
+
+pub fn gate_promote_wisp(
+    ledger: gate_Ledger,
+    wisp_id: str,
+    expected_hash: str,
+    task: Task,
+    actor: str,
+    reason: str,
+    at: i64
+) -> Result<(gate_Ledger, i64), gate_GateError> {
+    gate_cas(task.clone(), expected_hash)?
+    let seq = ledger.sequence + 1
+    let archives = ledger.archives.clone()
+    archives.push(gate_wisp_row(seq, wisp_id, "promoted", actor, reason, task, at))
+    .Ok((gate_Ledger {
+        sequence: seq
+        audits: ledger.audits.clone()
+        facts: ledger.facts.clone()
+        archives: archives
+    }, seq))
+}
+
+/// Burn every named wisp. One archive row per burned wisp, each with its own
+/// sequence — a burn of three wisps is three facts, not one.
+pub fn gate_burn_wisps(
+    ledger: gate_Ledger,
+    rows: Vec<gate_WispRow>,
+    action: str,
+    actor: str,
+    reason: str,
+    at: i64
+) -> (gate_Ledger, i64) {
+    let seq = ledger.sequence
+    let archives = Vec.new<gate_WispArchive>()
+    let i: u64 = 0
+    while i < ledger.archives.len() {
+        if ledger.archives.get_cloned(i) is .Some(row) {
+            archives.push(row)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < rows.len() {
+        if rows.get_cloned(j) is .Some(row) {
+            seq += 1
+            archives.push(gate_WispArchive {
+                sequence: seq
+                wisp_id: row.wisp_id
+                action: action.clone()
+                actor: actor.clone()
+                reason: reason.clone()
+                task_hash: row.expected_hash
+                task_json: ""
+                at: at
+            })
+        }
+        j += 1
+    }
+    (gate_Ledger {
+        sequence: seq
+        audits: ledger.audits.clone()
+        facts: ledger.facts.clone()
+        archives: archives
+    }, seq)
+}
+
+pub fn gate_wisp_archives(ledger: gate_Ledger, wisp_id: str) -> Vec<gate_WispArchive> {
+    let out = Vec.new<gate_WispArchive>()
+    let i: u64 = 0
+    while i < ledger.archives.len() {
+        if ledger.archives.get_cloned(i) is .Some(row) {
+            if row.wisp_id == wisp_id {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ── the local gate service (gates/service.gleam) ───────────────────────────
+
+@derive(std.Json)
+pub struct gate_Escalation {
+    pub local_only: bool
+    pub requested: bool
+    pub destinations: Vec<str>
+    pub network_attempted: bool
+}
+
+/// Escalation destinations the gate's own labels ask for. The answer is a
+/// description of a request, never a network action: `network_attempted` is a
+/// constant false because this module performs no provider I/O at all.
+pub fn gate_escalation(gate: Task) -> gate_Escalation {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < gate.labels.len() {
+        if gate.labels.get_cloned(i) is .Some(label) {
+            if label.starts_with("escalate:") {
+                out.push(label[9..label.len()].clone())
+            }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => gate_str_cmp(a, b) }
+    gate_Escalation {
+        local_only: true
+        requested: !out.is_empty()
+        destinations: out.clone()
+        network_attempted: false
+    }
+}
+
+/// The gate document named by `id`, refused when the id is not a gate.
+pub fn gate_find_gate(tasks: Vec<Task>, id: str) -> Result<Task, gate_GateError> {
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(task) {
+            if task.id == id {
+                if task.kind == TaskKind.Gate {
+                    return .Ok(task)
+                }
+                return .Err(gate_err("task is not a gate: ${id}"))
+            }
+        }
+        i += 1
+    }
+    .Err(gate_err("unknown gate: ${id}"))
+}
+
+/// Every gate in the task set, ordered by id so listings never reshuffle.
+pub fn gate_list_gates(tasks: Vec<Task>) -> Vec<Task> {
+    let out = Vec.new<Task>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(task) {
+            if task.kind == TaskKind.Gate {
+                out.push(task)
+            }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => gate_str_cmp(a.id.clone(), b.id.clone()) }
+    out
+}
+
+pub fn gate_replace_task(replacement: Task, tasks: Vec<Task>) -> Vec<Task> {
+    let out = Vec.with_capacity<Task>(tasks.len())
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(task) {
+            if task.id == replacement.id {
+                out.push(replacement.clone())
+            } else {
+                out.push(task)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Value of a `--flag value` pair, or `default`. Scans every position, so a
+/// flag written after other arguments is still found.
+pub fn gate_option_value(args: Vec<str>, name: str, default: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args.get_cloned(i) is .Some(flag) {
+            if flag == name {
+                if args.get_cloned(i + 1) is .Some(value) {
+                    return value
+                }
+            }
+        }
+        i += 1
+    }
+    default.clone()
+}
+
+pub fn gate_has_flag(args: Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args.get_cloned(i) is .Some(value) {
+            if value == wanted {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn gate_list_state_ok(wanted: str) -> bool {
+    wanted == "all" || wanted == "open" || wanted == "pending"
+}
+
+@derive(std.Json)
+pub struct gate_Summary {
+    pub gate_id: str
+    pub title: str
+    pub open: bool
+    pub reasons: Vec<str>
+    pub waiter_count: i64
+    pub escalation: gate_Escalation
+}
+
+pub fn gate_summary(
+    gate: Task,
+    pol: bloodunison.TrustPolicy,
+    ledger: gate_Ledger,
+    tasks: Vec<Task>,
+    now: i64
+) -> gate_Summary {
+    let active = gate_active_facts(ledger, gate.id.clone(), pol, now)
+    let state = gate_policy_state(gate.clone(), !active.is_empty(), now)
+    gate_Summary {
+        gate_id: gate.id.clone()
+        title: gate.title.clone()
+        open: gate_policy_is_open(state.clone())
+        reasons: gate_policy_reasons(state)
+        waiter_count: gate_waiters(gate.id.clone(), tasks).len().to_i64()
+        escalation: gate_escalation(gate)
+    }
+}
+
+/// The `gate list` payload: every gate matching `--state`, sorted by id.
+pub fn gate_list_json(
+    pol: bloodunison.TrustPolicy,
+    ledger: gate_Ledger,
+    tasks: Vec<Task>,
+    wanted: str,
+    now: i64
+) -> Result<str, gate_GateError> {
+    if !gate_list_state_ok(wanted.clone()) {
+        return .Err(gate_err("gate state must be all, open, or pending"))
+    }
+    let rows = Vec.new<gate_Summary>()
+    let gates = gate_list_gates(tasks.clone())
+    let i: u64 = 0
+    while i < gates.len() {
+        if gates.get_cloned(i) is .Some(gate) {
+            let row = gate_summary(gate, pol, ledger.clone(), tasks.clone(), now)
+            let keep = if wanted == "all" {
+                true
+            } else {
+                row.open == (wanted == "open")
+            }
+            if keep {
+                rows.push(row)
+            }
+        }
+        i += 1
+    }
+    .Ok(std.json.encode(rows))
+}
+
+@derive(std.Json)
+pub struct gate_AuditView {
+    pub sequence: i64
+    pub action: str
+    pub actor: str
+    pub reason: str
+    pub resolved_hash: str
+    pub at: i64
+}
+
+@derive(std.Json)
+pub struct gate_ShowView {
+    pub evaluation: gate_Evaluation
+    pub escalation: gate_Escalation
+    pub audit: Vec<gate_AuditView>
+}
+
+/// The `gate show` payload: the evaluation, the escalation request and the
+/// gate's audit trail, which is the whole story of the gate in one answer.
+pub fn gate_show_json(
+    pol: bloodunison.TrustPolicy,
+    ledger: gate_Ledger,
+    tasks: Vec<Task>,
+    id: str,
+    now: i64
+) -> Result<str, gate_GateError> {
+    let gate = gate_find_gate(tasks.clone(), id.clone())?
+    let active = gate_active_facts(ledger.clone(), id.clone(), pol, now)
+    let evaluation = gate_evaluate(gate.clone(), tasks, !active.is_empty(), now)
+    let audits = gate_gate_audits(ledger, id)
+    let views = Vec.new<gate_AuditView>()
+    let i: u64 = 0
+    while i < audits.len() {
+        if audits.get_cloned(i) is .Some(audit) {
+            views.push(gate_AuditView {
+                sequence: audit.sequence
+                action: audit.action.clone()
+                actor: audit.actor.clone()
+                reason: audit.reason.clone()
+                resolved_hash: audit.resolved_hash.clone()
+                at: audit.at
+            })
+        }
+        i += 1
+    }
+    .Ok(std.json.encode(gate_ShowView {
+        evaluation: evaluation
+        escalation: gate_escalation(gate)
+        audit: views
+    }))
+}
+
+/// The `gate check` payload: this gate's evaluation only.
+pub fn gate_check_json(
+    pol: bloodunison.TrustPolicy,
+    ledger: gate_Ledger,
+    tasks: Vec<Task>,
+    id: str,
+    now: i64
+) -> Result<str, gate_GateError> {
+    let gate = gate_find_gate(tasks.clone(), id.clone())?
+    let active = gate_active_facts(ledger, id, pol, now)
+    .Ok(std.json.encode(gate_evaluate(gate, tasks, !active.is_empty(), now)))
+}
+
+/// Tasks whose unsatisfied gate now has a live, trusted signed fact. Only
+/// `Gate` tasks with `gate_satisfied == false` are inspected — every other
+/// task passes through untouched, so this is safe to run over a whole store.
+pub fn gate_readiness_tasks(
+    pol: bloodunison.TrustPolicy,
+    ledger: gate_Ledger,
+    tasks: Vec<Task>,
+    now: i64
+) -> Vec<Task> {
+    let out = Vec.with_capacity<Task>(tasks.len())
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(task) {
+            if task.kind == TaskKind.Gate && !task.gate_satisfied {
+                let active = gate_active_facts(ledger.clone(), task.id.clone(), pol, now)
+                if active.is_empty() {
+                    out.push(task)
+                } else {
+                    out.push(gate_with_flag(task, true, now))
+                }
+            } else {
+                out.push(task)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct gate_ResolvePreview {
+    pub dry_run: bool
+    pub would_change: bool
+    pub action: str
+    pub reason: str
+    pub actor: str
+    pub before: gate_Evaluation
+    pub escalation: gate_Escalation
+}
+
+@derive(std.Json)
+pub struct gate_ResolveResult {
+    pub resolved: bool
+    pub audit_sequence: i64
+    pub reason: str
+    pub actor: str
+    pub after: gate_Evaluation
+}
+
+/// The `gate resolve` verb: preview on `--dry-run` (or when the gate is
+/// already resolved), otherwise write the resolved head plus its audit row
+/// under one sequence.
+pub fn gate_resolve_with(
+    pol: bloodunison.TrustPolicy,
+    ledger: gate_Ledger,
+    tasks: Vec<Task>,
+    id: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<(gate_Ledger, str), gate_GateError> {
+    let gate = gate_find_gate(tasks.clone(), id.clone())?
+    let reason = gate_option_value(args.clone(), "--reason", "manual resolution")
+    let actor = gate_option_value(args, "--actor", "local")
+    let dry_run = gate_has_flag(args, "--dry-run")
+    let active = gate_active_facts(ledger.clone(), id.clone(), pol, now)
+    let before = gate_evaluate(gate.clone(), tasks.clone(), !active.is_empty(), now)
+    let already_open = gate.gate_satisfied
+    let preview = gate_ResolvePreview {
+        dry_run: dry_run
+        would_change: !already_open
+        action: if already_open { "no_op" } else { "resolve" }
+        reason: reason.clone()
+        actor: actor.clone()
+        before: before
+        escalation: gate_escalation(gate.clone())
+    }
+    if dry_run || already_open {
+        return .Ok((ledger.clone(), std.json.encode(preview)))
+    }
+    let updated = gate_with_flag(gate.clone(), true, now)
+    let (next, seq) = gate_resolve_gate(
+        ledger.clone(),
+        gate.clone(),
+        gate_head_hash(gate.clone()),
+        gate_head_hash(updated.clone()),
+        "manual",
+        actor.clone(),
+        reason.clone(),
+        now
+    )?
+    let refreshed = gate_replace_task(updated.clone(), tasks)
+    let active_after = gate_active_facts(next.clone(), id, pol, now)
+    let after = gate_evaluate(
+        updated,
+        refreshed,
+        !active_after.is_empty(),
+        now
+    )
+    .Ok((next, std.json.encode(gate_ResolveResult {
+        resolved: true
+        audit_sequence: seq
+        reason: reason
+        actor: actor
+        after: after
+    })))
+}
+
+@derive(std.Json)
+pub struct gate_IngestResult {
+    pub verified: bool
+    pub persisted: bool
+    pub replay: bool
+    pub gate_id: str
+    pub issuer: str
+    pub expires_at: i64
+    pub audit_sequence: i64
+    pub reason: str
+}
+
+/// The `gate ingest-fact` verb: verify, then persist head + fact + audit. A
+/// gate already manually resolved is verified but never re-opened, and a
+/// replayed signature reports `replay: true` with its original sequence.
+pub fn gate_ingest_fact(
+    pol: bloodunison.TrustPolicy,
+    ledger: gate_Ledger,
+    tasks: Vec<Task>,
+    id: str,
+    issuer: str,
+    wire: str,
+    now: i64
+) -> Result<(gate_Ledger, str), gate_GateError> {
+    let gate = gate_find_gate(tasks, id.clone())?
+    let fact = match gate_fact_verify(pol, wire.clone(), id.clone(), issuer, now) {
+        .Ok(verified) => verified
+        .Err(message) => return .Err(gate_err(message))
+    }
+    if gate.gate_satisfied {
+        return .Ok((ledger.clone(), std.json.encode(gate_IngestResult {
+            verified: true
+            persisted: false
+            replay: false
+            gate_id: id.clone()
+            issuer: fact.author.clone()
+            expires_at: fact.expires_at
+            audit_sequence: 0
+            reason: "gate already manually resolved"
+        })))
+    }
+    let (next, created, seq) = gate_apply_verified_fact(
+        ledger,
+        gate.clone(),
+        gate_head_hash(gate),
+        fact.clone(),
+        wire,
+        "verified signed external fact",
+        now
+    )?
+    .Ok((next, std.json.encode(gate_IngestResult {
+        verified: true
+        persisted: created
+        replay: !created
+        gate_id: id.clone()
+        issuer: fact.author.clone()
+        expires_at: fact.expires_at
+        audit_sequence: seq
+        reason: "verified signed external fact"
+    })))
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+priv fn gate_t(id: str, kind: TaskKind, due: Option<i64>, satisfied: bool) -> Task {
+    gate_t_full(id, kind, due, satisfied, [], [])
+}
+
+priv fn gate_t_full(
+    id: str,
+    kind: TaskKind,
+    due: Option<i64>,
+    satisfied: bool,
+    relationships: Vec<Relationship>,
+    labels: Vec<str>
+) -> Task {
+    can_rehash(Task {
+        id: id.clone()
+        title: "task ${id}"
+        description: "gate test task"
+        status: TaskStatus.Open
+        assignee: .None
+        priority: 2
+        created_at: 100
+        updated_at: 100
+        relationships: relationships.clone()
+        labels: labels.clone()
+        content_hash: can_empty_hash()
+        parent_id: .None
+        kind: kind.clone()
+        defer_until: .None
+        closure_reason: .None
+        gate_due: due
+        gate_satisfied: satisfied
+        claim_lease_expires_at: .None
+    })
+}
+
+priv fn gate_rel(target: str, relation: RelationType) -> Relationship {
+    Relationship { target_id: target.clone(), relation: relation.clone() }
+}
+
+priv fn gate_pol(signer_id: str, secret: str, until: i64) -> bloodunison.TrustPolicy {
+    let keys = Vec.new<bloodunison.TrustedKey>()
+    keys.push(bloodunison.active(
+        bloodunison.new_signer(signer_id, secret),
+        0,
+        until
+    ))
+    bloodunison.policy(keys)
+}
+
+priv fn gate_wire(
+    signer_id: str,
+    secret: str,
+    gate_id: str,
+    observed_at: i64,
+    expires_at: i64
+) -> str {
+    gate_fact_encode(gate_fact_sign(
+        bloodunison.new_signer(signer_id, secret),
+        gate_id,
+        observed_at,
+        expires_at
+    ))
+}
+
+test "gate policy state: resolution outranks timer outranks fact" {
+    let gate = gate_t("bk-g", TaskKind.Gate, .None, false)
+    assert gate_policy_name(gate_policy_state(gate.clone(), false, 500)) == "manual_pending"
+    assert gate_policy_name(gate_policy_state(gate.clone(), true, 500)) == "fact_open"
+    let timed = gate_t("bk-t", TaskKind.Gate, .Some(1000), false)
+    assert gate_policy_name(gate_policy_state(timed.clone(), false, 999)) == "timer_pending"
+    assert gate_policy_name(gate_policy_state(timed.clone(), true, 999)) == "fact_open"
+    assert gate_policy_name(gate_policy_state(timed.clone(), false, 1000)) == "timer_open"
+    let resolved = gate_t("bk-r", TaskKind.Gate, .Some(1000), true)
+    assert gate_policy_name(gate_policy_state(resolved, false, 1000)) == "resolved"
+    let plain = gate_t("bk-p", TaskKind.DefaultTask, .None, false)
+    assert gate_policy_name(gate_policy_state(plain, true, 500)) == "fact_pending"
+    assert gate_policy_is_open(GatePolicyState.OpenByFact)
+    assert !gate_policy_is_open(GatePolicyState.PendingFact)
+    assert gate_policy_reasons(GatePolicyState.PendingFact) == ["valid_signed_fact_required"]
+}
+
+test "gate waiters are blocking relations only and ordered by id" {
+    let gate = gate_t("bk-g", TaskKind.Gate, .None, false)
+    let b = gate_t_full("bk-b", TaskKind.DefaultTask, .None, false, [gate_rel("bk-g", RelationType.Blocks)], [])
+    let a = gate_t_full("bk-a", TaskKind.DefaultTask, .None, false, [gate_rel("bk-g", RelationType.WaitsFor)], [])
+    let c = gate_t_full("bk-c", TaskKind.DefaultTask, .None, false, [gate_rel("bk-g", RelationType.RelatesTo)], [])
+    let waiters = gate_waiters("bk-g", [b.clone(), a.clone(), c.clone()])
+    assert waiters.len() == 2
+    assert waiters[0].id == "bk-a"
+    assert waiters[1].id == "bk-b"
+    let ev = gate_evaluate(gate.clone(), [gate.clone(), a, b], false, 500)
+    assert !ev.open
+    assert ev.state == "manual_pending"
+    assert ev.waiters.len() == 2
+    assert ev.waiters[0].ready_if_resolved
+    let open_ev = gate_evaluate(gate.clone(), [gate.clone()], true, 500)
+    assert open_ev.open
+    assert open_ev.state == "fact_open"
+    assert open_ev.reasons == ["signed_fact_satisfied"]
+    assert gate_evaluate_json(gate, [], false, 500).starts_with("{")
+}
+
+test "gate flag rewrite rehashes and touch keeps the flag" {
+    let gate = gate_t("bk-g", TaskKind.Gate, .None, false)
+    let flagged = gate_with_flag(gate.clone(), true, 900)
+    assert flagged.gate_satisfied
+    assert flagged.updated_at == 900
+    assert can_content_hash_valid(flagged.clone())
+    assert gate_head_hash(flagged.clone()) != gate_head_hash(gate.clone())
+    let touched = gate_touch_task(flagged.clone(), 950)
+    assert touched.gate_satisfied
+    assert touched.updated_at == 950
+    assert can_content_hash_valid(touched.clone())
+    let preview = gate_preview_tasks(gate.clone(), [gate.clone()])
+    assert preview.len() == 1
+    assert preview[0].gate_satisfied
+}
+
+priv fn gate_verdict(r: Result<gate_Fact, str>) -> str {
+    match r {
+        .Ok(_) => "admitted"
+        .Err(_) => "refused"
+    }
+}
+
+priv fn gate_refusal(r: Result<gate_Fact, str>) -> str {
+    match r {
+        .Ok(_) => "admitted"
+        .Err(message) => message.clone()
+    }
+}
+
+test "gate fact signs, encodes and verifies inside its window" {
+    let pol = gate_pol("ci", "s3cret", bloodunison.never)
+    let wire = gate_wire("ci", "s3cret", "bk-g", 1000, 2000)
+    let fact = match gate_fact_decode(wire.clone()) {
+        .Ok(found) => found
+        .Err(_) => gate_Fact {
+            gate_id: ""
+            state: ""
+            observed_at: 0
+            expires_at: 0
+            author: ""
+            signature: ""
+        }
+    }
+    assert fact.gate_id == "bk-g"
+    assert fact.state == "satisfied"
+    assert fact.author == "ci"
+    assert gate_fact_subject("bk-g") == "bankai-gate-fact-v1:bk-g"
+    assert gate_fact_payload(1000, 2000) == "1000:2000"
+    let verified = gate_fact_verify(pol.clone(), wire.clone(), "bk-g", "ci", 1500)
+    assert gate_verdict(verified) == "admitted"
+    let early = gate_verdict(gate_fact_verify(pol.clone(), wire.clone(), "bk-g", "ci", 999))
+    assert early == "refused"
+    let late = gate_verdict(gate_fact_verify(pol, wire, "bk-g", "ci", 2000))
+    assert late == "refused"
+}
+
+test "gate fact refuses wrong gate, wrong issuer, unknown and revoked keys" {
+    let pol = gate_pol("ci", "s3cret", bloodunison.never)
+    let wire = gate_wire("ci", "s3cret", "bk-g", 1000, 2000)
+    let by_gate = gate_verdict(gate_fact_verify(pol.clone(), wire.clone(), "bk-other", "ci", 1500))
+    assert by_gate == "refused"
+    let by_issuer = gate_verdict(gate_fact_verify(pol.clone(), wire.clone(), "bk-g", "eve", 1500))
+    assert by_issuer == "refused"
+    let unknown = match gate_fact_verify(pol, wire.clone(), "bk-g", "eve2", 1500) {
+        .Ok(_) => "admitted"
+        .Err(message) => message
+    }
+    assert unknown.contains("not issuer")
+    let keys = Vec.new<bloodunison.TrustedKey>()
+    keys.push(bloodunison.revoked(bloodunison.new_signer("ci", "s3cret")))
+    let revoked = bloodunison.policy(keys)
+    let status = gate_issuer_status(revoked.clone(), "ci", 1500)
+    assert status.revoked
+    assert !status.admits
+    let refused = match gate_fact_verify(revoked, wire.clone(), "bk-g", "ci", 1500) {
+        .Ok(_) => "admitted"
+        .Err(message) => message
+    }
+    assert refused == "key_revoked:ci"
+    let tampered = gate_wire("ci", "wrong-secret", "bk-g", 1000, 2000)
+    let mismatch = match gate_fact_verify(pol.clone(), tampered, "bk-g", "ci", 1500) {
+        .Ok(_) => "admitted"
+        .Err(message) => message
+    }
+    assert mismatch == "signature_mismatch:ci"
+    let status_ok = gate_issuer_status(pol, "ci", 1500)
+    assert status_ok.admits
+    assert !status_ok.revoked
+}
+
+test "gate fact decode refuses non-gate evidence shapes" {
+    let wrong_subject = gate_fact_encode(bloodunison.sign(
+        bloodunison.new_signer("ci", "s3cret"),
+        "other-domain:bk-g",
+        bloodunison.Kind.Io,
+        "satisfied",
+        "1000:2000",
+        1000
+    ))
+    assert gate_fact_decode(wrong_subject).is_err()
+    let wrong_kind = gate_fact_encode(bloodunison.sign(
+        bloodunison.new_signer("ci", "s3cret"),
+        "bankai-gate-fact-v1:bk-g",
+        bloodunison.Kind.Test,
+        "satisfied",
+        "1000:2000",
+        1000
+    ))
+    assert gate_fact_decode(wrong_kind).is_err()
+    let wrong_state = gate_fact_encode(bloodunison.sign(
+        bloodunison.new_signer("ci", "s3cret"),
+        "bankai-gate-fact-v1:bk-g",
+        bloodunison.Kind.Io,
+        "failed",
+        "1000:2000",
+        1000
+    ))
+    assert gate_fact_decode(wrong_state).is_err()
+    let bad_payload = gate_fact_encode(bloodunison.sign(
+        bloodunison.new_signer("ci", "s3cret"),
+        "bankai-gate-fact-v1:bk-g",
+        bloodunison.Kind.Io,
+        "satisfied",
+        "not-a-window",
+        1000
+    ))
+    assert gate_fact_decode(bad_payload).is_err()
+    assert gate_fact_decode("not evidence at all").is_err()
+}
+
+test "gate ledger stores facts once and keeps their audit sequence" {
+    let pol = gate_pol("ci", "s3cret", bloodunison.never)
+    let gate = gate_t("bk-g", TaskKind.Gate, .None, false)
+    let wire = gate_wire("ci", "s3cret", "bk-g", 1000, 2000)
+    let fact = match gate_fact_decode(wire.clone()) {
+        .Ok(found) => found
+        .Err(_) => gate_Fact {
+            gate_id: ""
+            state: ""
+            observed_at: 0
+            expires_at: 0
+            author: ""
+            signature: ""
+        }
+    }
+    let ledger = gate_empty_ledger()
+    let (l1, created, seq) = gate_apply_verified_fact(
+        ledger,
+        gate.clone(),
+        gate_head_hash(gate.clone()),
+        fact.clone(),
+        wire.clone(),
+        "verified signed external fact",
+        1500
+    )?
+    assert created
+    assert seq == 1
+    let (l2, again, seq2) = gate_apply_verified_fact(
+        l1.clone(),
+        gate.clone(),
+        gate_head_hash(gate.clone()),
+        fact.clone(),
+        wire.clone(),
+        "verified signed external fact",
+        1501
+    )?
+    assert !again
+    assert seq2 == seq
+    assert l2.facts.len() == 1
+    assert gate_gate_audits(l2.clone(), "bk-g").len() == 1
+    assert gate_valid_facts(l2.clone(), "bk-g", 1500).len() == 1
+    assert gate_valid_facts(l2.clone(), "bk-g", 2000).is_empty()
+    assert gate_active_facts(l2.clone(), "bk-g", pol.clone(), 1500).len() == 1
+    let stale = gate_apply_verified_fact(
+        l2.clone(),
+        gate.clone(),
+        "stale-head",
+        fact.clone(),
+        wire,
+        "verified signed external fact",
+        1502
+    )
+    assert stale.is_err()
+    let mismatched = match gate_list_json(pol, l2, [gate], "bogus", 1500) {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+    assert mismatched.contains("gate state must be")
+}
+
+test "gate resolve writes the head and audit only when the head matches" {
+    let pol = gate_pol("ci", "s3cret", bloodunison.never)
+    let gate = gate_t("bk-g", TaskKind.Gate, .None, false)
+    let ledger = gate_empty_ledger()
+    let head = gate_head_hash(gate.clone())
+    let dry = gate_resolve_with(pol.clone(), ledger.clone(), [gate.clone()], "bk-g", ["--dry-run", "--reason", "check", "--actor", "moe"], 1500)?
+    assert dry.1.contains("\"dry_run\":true")
+    assert dry.1.contains("\"action\":\"resolve\"")
+    let (after, json) = gate_resolve_with(pol.clone(), dry.0, [gate.clone()], "bk-g", ["--reason", "operator said so", "--actor", "moe"], 1500)?
+    assert json.contains("\"resolved\":true")
+    assert json.contains("\"audit_sequence\":1")
+    assert after.audits.len() == 1
+    assert after.audits[0].action == "manual"
+    assert after.audits[0].actor == "moe"
+    assert after.audits[0].resolved_hash != head
+    let second = gate_resolve_with(pol.clone(), after.clone(), [gate_with_flag(gate.clone(), true, 1500)], "bk-g", [], 1501)?
+    assert second.0.audits.len() == 1
+    assert second.1.contains("\"action\":\"no_op\"")
+    let not_gate = gate_t("bk-x", TaskKind.DefaultTask, .None, false)
+    assert gate_resolve_with(pol, ledger, [not_gate], "bk-x", [], 1500).is_err()
+}
+
+test "gate service summarises, lists and shows gates" {
+    let pol = gate_pol("ci", "s3cret", bloodunison.never)
+    let gate = gate_t_full(
+        "bk-g",
+        TaskKind.Gate,
+        .None,
+        false,
+        [],
+        ["boring", "escalate:ops", "escalate:chat"]
+    )
+    let waiter = gate_t_full(
+        "bk-w",
+        TaskKind.DefaultTask,
+        .None,
+        false,
+        [gate_rel("bk-g", RelationType.Blocks)],
+        []
+    )
+    let tasks = Vec.with_capacity<Task>(2)
+    tasks.push(gate.clone())
+    tasks.push(waiter)
+    let ledger = gate_empty_ledger()
+    let esc = gate_escalation(gate.clone())
+    assert esc.requested
+    assert esc.destinations == ["chat", "ops"]
+    assert esc.local_only && !esc.network_attempted
+    let rows = gate_list_json(pol.clone(), ledger.clone(), tasks.clone(), "open", 1500)?
+    assert rows == "[]"
+    let pending = gate_list_json(pol.clone(), ledger.clone(), tasks.clone(), "pending", 1500)?
+    assert pending.contains("\"waiter_count\":1")
+    assert pending.contains("manual_pending") == false
+    let shown = gate_show_json(pol.clone(), ledger.clone(), tasks.clone(), "bk-g", 1500)?
+    assert shown.contains("\"state\":\"manual_pending\"")
+    let checked = gate_check_json(pol.clone(), ledger.clone(), tasks.clone(), "bk-g", 1500)?
+    assert checked.contains("\"open\":false")
+    assert gate_list_json(pol, ledger, tasks, "all", 1500)?.contains("bk-g")
+}
+
+test "gate service readiness flips a gate only on a live trusted fact" {
+    let pol = gate_pol("ci", "s3cret", bloodunison.never)
+    let gate = gate_t("bk-g", TaskKind.Gate, .None, false)
+    let plain = gate_t("bk-w", TaskKind.DefaultTask, .None, false)
+    let wire = gate_wire("ci", "s3cret", "bk-g", 1000, 2000)
+    let ledger = gate_empty_ledger()
+    let idle = gate_readiness_tasks(pol.clone(), ledger.clone(), [gate.clone(), plain.clone()], 1500)
+    assert !idle[0].gate_satisfied
+    let (with_fact, json) = gate_ingest_fact(
+        pol.clone(),
+        ledger.clone(),
+        [gate.clone(), plain.clone()],
+        "bk-g",
+        "ci",
+        wire.clone(),
+        1500
+    )?
+    assert json.contains("\"persisted\":true")
+    assert json.contains("\"replay\":false")
+    let ready = gate_readiness_tasks(pol.clone(), with_fact.clone(), [gate.clone(), plain.clone()], 1500)
+    assert ready[0].gate_satisfied
+    assert can_content_hash_valid(ready[0].clone())
+    assert !ready[1].gate_satisfied
+    let expired = gate_readiness_tasks(pol.clone(), with_fact.clone(), [gate.clone(), plain.clone()], 2000)
+    assert !expired[0].gate_satisfied
+    let replay = gate_ingest_fact(
+        pol.clone(),
+        with_fact.clone(),
+        [gate.clone(), plain],
+        "bk-g",
+        "ci",
+        wire,
+        1500
+    )?
+    assert replay.1.contains("\"replay\":true")
+    assert replay.0.facts.len() == 1
+    let resolved = gate_with_flag(gate.clone(), true, 1500)
+    let (kept, resolved_json) = gate_ingest_fact(
+        pol,
+        with_fact,
+        [resolved],
+        "bk-g",
+        "ci",
+        gate_wire("ci", "s3cret", "bk-g", 1000, 2000),
+        1500
+    )?
+    assert kept.facts.len() == 1
+    assert resolved_json.contains("already manually resolved")
+}
+
+test "gate option parsing and wisp archive lifecycle" {
+    assert gate_option_value(["--reason", "why", "--actor", "moe"], "--actor", "local") == "moe"
+    assert gate_option_value(["--dry-run"], "--reason", "manual") == "manual"
+    assert gate_has_flag(["--reason", "why", "--dry-run"], "--dry-run")
+    assert !gate_has_flag(["--reason", "--dry-run"], "--other")
+    assert gate_list_state_ok("pending")
+    let wisp = gate_t_full(
+        "bk-wisp",
+        TaskKind.Wisp,
+        .None,
+        false,
+        [],
+        []
+    )
+    let ledger = gate_empty_ledger()
+    assert gate_wisp_expiry(wisp.clone()) is .None
+    let (l1, s1) = gate_create_wisp(ledger, "bk-wisp", wisp.clone(), "moe", 900)
+    assert s1 == 1
+    assert gate_wisp_archives(l1.clone(), "bk-wisp").len() == 1
+    assert gate_wisp_archives(l1.clone(), "bk-wisp")[0].task_hash == gate_head_hash(wisp.clone())
+    let promoted = gate_promote_wisp(
+        l1.clone(),
+        "bk-wisp",
+        gate_head_hash(wisp.clone()),
+        wisp.clone(),
+        "moe",
+        "wisp promoted",
+        950
+    )?
+    assert promoted.1 == 2
+    assert gate_promote_wisp(l1.clone(), "bk-wisp", "stale", wisp.clone(), "moe", "nope", 950).is_err()
+    let rows = Vec.new<gate_WispRow>()
+    rows.push(gate_WispRow { wisp_id: "bk-wisp", expected_hash: "abc" })
+    rows.push(gate_WispRow { wisp_id: "bk-wisp2", expected_hash: "def" })
+    let (burned, last) = gate_burn_wisps(promoted.0, rows, "burned", "moe", "expired", 1200)
+    assert last == 4
+    let rows_all = gate_wisp_archives(burned, "bk-wisp")
+    assert rows_all.len() == 3
+    assert rows_all[2].action == "burned"
+    assert rows_all[2].at == 1200
+}

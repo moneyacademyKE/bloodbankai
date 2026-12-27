@@ -1,0 +1,453 @@
+namespace bloodbankai
+
+// ---------------------------------------------------------------------------
+// Prime: the short, token-bounded context pack an AI coding agent needs before
+// it touches a workspace.
+//
+// One briefing = three things already owned elsewhere, rendered once:
+//   * status counts        — `blooddb_store.bdb_status_counts`
+//   * ready task ids       — `graph.gph_ready_task_ids_at` (policy order)
+//   * recalled memories    — `memory.mem_all`
+// Nothing here decides readiness or reads storage on its own: this module is a
+// renderer, so the briefing can never disagree with the task plane.
+//
+// Everything is deterministic. Timestamps are caller-supplied (`now`), the
+// stealth path is a pure hash of the repo path, and the rendered text is capped
+// so a workspace with 500 ready tasks still costs an agent one screenful.
+//
+// Flat-namespace discipline: every top-level helper carries the `prime_`
+// prefix.
+// ---------------------------------------------------------------------------
+
+/// The workspace task database file, relative to the workspace directory.
+pub const prime_task_db: str = "tasks.bdb"
+
+/// Where stealth workspaces live, relative to the user's home directory.
+pub const prime_stealth_root: str = ".bloodbankai"
+
+/// Subdirectory of the stealth root that holds one directory per repo.
+pub const prime_stealth_leaf: str = "stealth"
+
+/// How many hex characters of the repo digest name a stealth workspace.
+pub const prime_stealth_slug_len: u64 = 12
+
+/// Most ready tasks a briefing lists before eliding the tail.
+pub const prime_max_ready: u64 = 8
+
+/// Most recalled memories a briefing lists before eliding the tail.
+pub const prime_max_memories: u64 = 5
+
+/// Characters kept from a single memory before it is clipped.
+pub const prime_memory_chars: u64 = 120
+
+/// Characters kept from a task title before it is clipped.
+pub const prime_title_chars: u64 = 96
+
+/// Hard ceiling on the rendered briefing (a token budget in characters).
+pub const prime_max_chars: u64 = 1400
+
+/// Path of the workspace task database.
+pub fn prime_task_db_path(workspace: str) -> str {
+    std.path.join(workspace.clone(), prime_task_db)
+}
+
+/// Keep the first `max` characters of `text`, marking the cut with an ellipsis.
+/// Cuts on a UTF-8 boundary, so a clipped briefing is still valid text.
+pub fn prime_clip(text: str, max: u64) -> str {
+    if text.len() <= max {
+        text.clone()
+    } else {
+        let cut = text.floor_char_boundary(max)
+        "${text[0..cut].clone()}…"
+    }
+}
+
+/// First `prime_stealth_slug_len` hex characters of the SHA-256 of `text`.
+pub fn prime_slug(text: str) -> str {
+    let hex = bloodunison.hash_to_hex(bloodunison.hash_str(text))
+    let cut = hex.floor_char_boundary(prime_stealth_slug_len)
+    hex[0..cut].clone()
+}
+
+/// The task with `id`, cloned out of the live set.
+pub fn prime_find_task(tasks: Vec<Task>, id: str) -> Option<Task> {
+    let out: Option<Task> = .None
+    let i: u64 = 0
+    while i < tasks.len() && out.is_none() {
+        if tasks[i].id == id {
+            out = .Some(tasks[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// What one briefing reads out of the store: the status ledger and the live
+/// task set. Kept as a struct so the renderer takes data, not an open handle.
+pub struct prime_Snapshot {
+    pub counts: Vec<bdb_StatusCount>
+    pub tasks: Vec<Task>
+}
+
+/// Open the workspace task database, read its status ledger and live tasks,
+/// and close it again. Every failure is a message naming the workspace.
+pub fn prime_load(workspace: str) -> Result<prime_Snapshot, str> needs { std.sys.Fs } {
+    let path = prime_task_db_path(workspace.clone())
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err("task store could not be opened: $path")
+        blooddb.Error { code, .. } => return .Err("task store is unreadable ($code): $path")
+    }
+    defer bdb_close_quiet(move s)
+    let counts = bdb_status_counts(s) catch {
+        blooddb.Error { code, .. } => return .Err("task store is unreadable ($code): $path")
+        std.sys.IoError { .. } => return .Err("task store could not be read: $path")
+        std.Malformed { .. } => return .Err("task store holds invalid UTF-8: $path")
+        std.json.Bad { .. } => return .Err("task store holds an undecodable task: $path")
+    }
+    let tasks = bdb_list_tasks(s) catch {
+        blooddb.Error { code, .. } => return .Err("task store is unreadable ($code): $path")
+        std.sys.IoError { .. } => return .Err("task store could not be read: $path")
+        std.Malformed { .. } => return .Err("task store holds invalid UTF-8: $path")
+        std.json.Bad { .. } => return .Err("task store holds an undecodable task: $path")
+    }
+    .Ok(prime_Snapshot { counts: counts, tasks: tasks })
+}
+
+/// Render the status ledger as markdown bullets, in canonical status order.
+pub fn prime_render_status(counts: Vec<bdb_StatusCount>) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < counts.len() {
+        if counts.get_view(i) is .Some(sc) {
+            parts.push("- ${sc.status.clone()}: ${std.text.show(sc.count)}")
+        }
+        i += 1
+    }
+    parts
+}
+
+/// Render the ready-task section: ids with priority and title, capped.
+pub fn prime_render_ready(tasks: Vec<Task>, ready: Vec<str>) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let shown = if ready.len() > prime_max_ready { prime_max_ready } else { ready.len() }
+    parts.push("## Ready tasks ($shown of ${std.text.show(ready.len())})")
+    if ready.len() == 0 {
+        parts.push("- none: every executable task is blocked, deferred or closed")
+    } else {
+        let i: u64 = 0
+        while i < shown {
+            if ready.get_cloned(i) is .Some(id) {
+                match prime_find_task(tasks.clone(), id.clone()) {
+                    .Some(t) => parts.push("- [p${std.text.show(t.priority)}] ${t.id.clone()} — ${prime_clip(t.title.clone(), prime_title_chars)}")
+                    .None => parts.push("- ${id.clone()}")
+                }
+            }
+            i += 1
+        }
+        if ready.len() > shown {
+            parts.push("- … ${std.text.show(ready.len() - shown)} more ready task(s) omitted")
+        }
+    }
+    parts
+}
+
+/// Render the recalled-memory section: newest first, each clipped.
+pub fn prime_render_memories(memories: Vec<mem_Memory>) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let total = memories.len()
+    let shown = if total > prime_max_memories { prime_max_memories } else { total }
+    parts.push("## Recalled memories ($shown of ${std.text.show(total)})")
+    if total == 0 {
+        parts.push("- none recorded yet in this workspace")
+    } else {
+        let i: u64 = 0
+        while i < shown {
+            let idx = total - 1 - i
+            if memories.get_cloned(idx) is .Some(m) {
+                parts.push("- (${std.text.show(m.created_at)}) ${prime_clip(m.text.clone(), prime_memory_chars)}")
+            }
+            i += 1
+        }
+        if total > shown {
+            parts.push("- … ${std.text.show(total - shown)} older memories omitted")
+        }
+    }
+    parts
+}
+
+/// A concise, token-bounded markdown briefing for an AI coding agent: where the
+/// workspace stands (status counts), what it could do next (ready tasks at
+/// `now`), and what the workspace already knows (recalled memories).
+pub fn prime_briefing(workspace: str, now: i64) -> Result<str, str> needs { std.sys.Fs } {
+    let snap = match prime_load(workspace.clone()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let memories = match mem_all(workspace.clone()) {
+        .Ok(ms) => ms
+        .Err(e) => return .Err(e)
+    }
+    let ready = gph_ready_task_ids_at(snap.tasks.clone(), now)
+    let parts = Vec.new<str>()
+    parts.push("# BloodBankai briefing — ${workspace.clone()}")
+    parts.push("")
+    parts.push("## Status")
+    let counts = prime_render_status(snap.counts.clone())
+    let c: u64 = 0
+    while c < counts.len() {
+        if counts.get_cloned(c) is .Some(line) { parts.push(line) }
+        c += 1
+    }
+    parts.push("")
+    let ready_lines = prime_render_ready(snap.tasks.clone(), ready)
+    let r: u64 = 0
+    while r < ready_lines.len() {
+        if ready_lines.get_cloned(r) is .Some(line) { parts.push(line) }
+        r += 1
+    }
+    parts.push("")
+    let mem_lines = prime_render_memories(memories)
+    let m: u64 = 0
+    while m < mem_lines.len() {
+        if mem_lines.get_cloned(m) is .Some(line) { parts.push(line) }
+        m += 1
+    }
+    let body = std.text.join(parts, "\n")
+    if body.len() > prime_max_chars {
+        let cut = body.floor_char_boundary(prime_max_chars)
+        return .Ok("${body[0..cut].clone()}\n… briefing truncated at ${std.text.show(prime_max_chars)} characters")
+    }
+    .Ok(body)
+}
+
+/// A paste-ready `AGENTS.md` section describing this project to an agent.
+pub fn prime_onboard() -> str {
+    let parts = Vec.new<str>()
+    parts.push("<!-- bloodbankai: paste this section into AGENTS.md -->")
+    parts.push("")
+    parts.push("## BloodBankai")
+    parts.push("")
+    parts.push("Task plane for this repo, in Blood. Flat `namespace bloodbankai` across every `.blood` file.")
+    parts.push("")
+    parts.push("- **Readiness before you write:** `blood --db <db-dir> prime` prints status counts, ready task ids (policy order: priority, then oldest first) and recalled memories for the workspace.")
+    parts.push("- **Claim before you work:** take a ready task (lease, not a lock), and never start a task that a blocking edge holds — `graph.blood` decides readiness, not your judgement.")
+    parts.push("- **One task, one concern:** close with a witness (command, SHA, test count), then re-run `prime` and take the next ready task.")
+    parts.push("- **Capture what you learned:** record an insight as a memory (`memory.blood`) so the next briefing carries it.")
+    parts.push("- **Canonical types stay in `types.blood`:** `TaskKind`, `TaskStatus`, `RelationType`, `Relationship`, `Task`. Never redeclare them; helpers carry a module prefix (`prime_`, `gph_`, `bdb_`, `mem_`, `bld_`, `rule_`, `cli_`).")
+    parts.push("- **Persistence is one file:** tasks live in `<workspace>/tasks.bdb` through `blooddb_store.blood`; every write appends an immutable revision, and a task whose content hash does not match its canonical bytes is refused.")
+    parts.push("- **Build and test:** `blood check <file>` then `blood test <file>`; filesystem effects go through `std.sys.Fs` so a test can `provide { std.sys.Host }` or `provide { std.sys.MemFs }`.")
+    parts.push("- **Stealth workspaces:** `prime_stealth_workspace(home, repo_dir)` pins a repo's scratch workspace at `<home>/.bloodbankai/stealth/<sha256-12 of repo path>` — deterministic, so the same repo always maps to the same directory.")
+    parts.push("- **Verbs:** `prime`, `onboard`, `stealth-path` (see `prime_dispatch`).")
+    std.text.join(parts, "\n")
+}
+
+/// Deterministic stealth workspace for `repo_dir`: `<home>/.bloodbankai/stealth/`
+/// plus the first 12 hex characters of the SHA-256 of the repo path. The same
+/// repo path always yields the same directory, on any machine and any run.
+pub fn prime_stealth_workspace(home: str, repo_dir: str) -> str {
+    let base = std.path.join(home.clone(), prime_stealth_root)
+    let root = std.path.join(base, prime_stealth_leaf)
+    std.path.join(root, prime_slug(repo_dir.clone()))
+}
+
+/// Route one `prime` subcommand. `.None` means "not a prime verb" — another
+/// module owns this argument list.
+pub fn prime_dispatch(workspace: str, home: str, args: Vec<str>, now: i64) -> Option<Result<str, str>>
+    needs { std.sys.Fs } {
+    let verb = match args.get_cloned(0) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if verb == "prime" {
+        .Some(prime_briefing(workspace, now))
+    } else if verb == "onboard" {
+        .Some(.Ok(prime_onboard()))
+    } else if verb == "stealth-path" {
+        let repo = match args.get_cloned(1) {
+            .Some(p) => p
+            .None => workspace.clone()
+        }
+        .Some(.Ok(prime_stealth_workspace(home, repo)))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+/// Test-side unwrap for a briefing result: a refusal collapses to "" so the
+/// following assertions fail loudly on the missing content.
+priv fn handle_briefing(r: Result<str, str>) -> str {
+    match r {
+        .Ok(text) => text.clone()
+        .Err(_) => ""
+    }
+}
+
+/// Record a memory in a test, failing loudly when the store refuses it.
+priv fn record_memory(workspace: str, text: str, at: i64) needs { std.sys.Fs } {
+    match mem_remember(workspace, text, at) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "prime_briefing on an empty workspace reports zeros and no ready work" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-prime-empty-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let out = handle_briefing(prime_briefing(ws.clone(), 1000))
+        assert out.contains("# BloodBankai briefing")
+        assert out.contains("- open: 0")
+        assert out.contains("- completed: 0")
+        assert out.contains("Ready tasks (0 of 0)")
+        assert out.contains("Recalled memories (0 of 0)")
+        assert out.contains("none recorded yet")
+    }
+}
+
+test "prime_briefing combines counts, ready ids and recalled memories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-prime-full-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        {
+            let s = bdb_open(prime_task_db_path(ws.clone()))?
+            defer bdb_close_quiet(move s)
+            let open_task = bld_build(
+                "bk-prime-ready",
+                "Ship the briefing",
+                "render one screenful",
+                TaskStatus.Open,
+                .None,
+                1,
+                10,
+                10,
+                []
+            )
+            let done_task = bld_build(
+                "bk-prime-done",
+                "Already finished",
+                "closed work",
+                TaskStatus.Completed,
+                .None,
+                2,
+                11,
+                12,
+                []
+            )
+            let _ = bdb_store_task(mut s, open_task)?
+            let _ = bdb_store_task(mut s, done_task)?
+        }
+        record_memory(ws.clone(), "tasks live in one .bdb file", 42)
+        let out = handle_briefing(prime_briefing(ws.clone(), 1000))
+        assert out.contains("- open: 1")
+        assert out.contains("- completed: 1")
+        assert out.contains("Ready tasks (1 of 1)")
+        assert out.contains("bk-prime-ready")
+        assert out.contains("Ship the briefing")
+        assert !out.contains("bk-prime-done")
+        assert out.contains("Recalled memories (1 of 1)")
+        assert out.contains("tasks live in one .bdb file")
+    }
+}
+
+test "prime_briefing caps the ready list and clips long memories" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-prime-cap-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        {
+            let s = bdb_open(prime_task_db_path(ws.clone()))?
+            defer bdb_close_quiet(move s)
+            let i: u64 = 0
+            while i < 11 {
+                let id = "bk-prime-${std.text.show(i)}"
+                let t = bld_build(
+                    id,
+                    "Filler task ${std.text.show(i)}",
+                    "body",
+                    TaskStatus.Open,
+                    .None,
+                    1 + i.to_i64(),
+                    i.to_i64(),
+                    i.to_i64(),
+                    []
+                )
+                let _ = bdb_store_task(mut s, t)?
+                i += 1
+            }
+        }
+        let long_body = std.text.join(Vec.filled<str>(30, "a very long recalled memory sentence."), " ")
+        let long = "memo 900 ${long_body}"
+        record_memory(ws.clone(), long, 77)
+        let out = handle_briefing(prime_briefing(ws.clone(), 1000))
+        assert out.contains("Ready tasks (8 of 11)")
+        assert out.contains("3 more ready task(s) omitted")
+        assert out.contains("…")
+        assert out.len() <= prime_max_chars + 200
+    }
+}
+
+test "prime_onboard is a paste-ready AGENTS.md section" {
+    let snip = prime_onboard()
+    assert snip.contains("AGENTS.md")
+    assert snip.contains("## BloodBankai")
+    assert snip.contains("blood --db")
+    assert snip.contains("types.blood")
+    assert snip.contains("tasks.bdb")
+}
+
+test "prime_stealth_workspace pins a repo to one deterministic path" {
+    let a = prime_stealth_workspace("/home/moe", "/home/moe/repo")
+    let b = prime_stealth_workspace("/home/moe", "/home/moe/repo")
+    assert a == b
+    assert a.starts_with("/home/moe/.bloodbankai/stealth/")
+    let slug = prime_slug("/home/moe/repo")
+    assert slug.len() == prime_stealth_slug_len
+    assert a.ends_with(slug)
+    let other = prime_stealth_workspace("/home/moe", "/home/moe/other")
+    assert other != a
+    let elsewhere = prime_stealth_workspace("/home/moe", "/home/moe/repo")
+    assert elsewhere == a
+}
+
+test "prime_dispatch routes prime, onboard and stealth-path and ignores other verbs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-prime-disp-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        assert prime_dispatch(ws.clone(), "/home/moe", ["bogus"], 1000).is_none()
+        assert prime_dispatch(ws.clone(), "/home/moe", Vec.new<str>(), 1000).is_none()
+        match prime_dispatch(ws.clone(), "/home/moe", ["prime"], 1000) {
+            .Some(res) => {
+                match res {
+                    .Ok(text) => assert text.contains("# BloodBankai briefing")
+                    .Err(msg) => assert msg.is_empty()
+                }
+            }
+            .None => assert false
+        }
+        match prime_dispatch(ws.clone(), "/home/moe", ["onboard"], 1000) {
+            .Some(res) => {
+                match res {
+                    .Ok(text) => assert text.contains("## BloodBankai")
+                    .Err(msg) => assert msg.is_empty()
+                }
+            }
+            .None => assert false
+        }
+        match prime_dispatch(ws.clone(), "/home/moe", ["stealth-path", "/home/moe/repo"], 1000) {
+            .Some(res) => {
+                match res {
+                    .Ok(path) => assert path == prime_stealth_workspace("/home/moe", "/home/moe/repo")
+                    .Err(msg) => assert msg.is_empty()
+                }
+            }
+            .None => assert false
+        }
+    }
+}

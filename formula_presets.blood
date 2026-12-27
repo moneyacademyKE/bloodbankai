@@ -1,0 +1,328 @@
+namespace bloodbankai
+
+// Built-in workflow formula presets: four production-ready molecule templates,
+// each a JSON string that `mol_decode_template` decodes and `mol_validate`
+// accepts, so `fpre_install_all` can register them into any workspace with
+// `mol_register_template` and a caller can instantiate them by name.
+//
+// Every variable is optional-with-default: a preset must instantiate from the
+// empty binding list, otherwise the template is a chore to use, not a preset.
+
+pub const fpre_release_ceremony_name: str = "release-ceremony"
+
+pub const fpre_class_defect_repair_name: str = "class-of-defect-repair"
+
+pub const fpre_parallel_port_wave_name: str = "parallel-port-wave"
+
+pub const fpre_health_patrol_name: str = "health-patrol"
+
+/// lint -> test -> certify -> tag-release.
+pub fn fpre_release_ceremony_source() -> str {
+    """
+{
+  "schema": 1,
+  "name": "release-ceremony",
+  "variables": [
+    { "name": "repo", "required": false, "default": "theseus" },
+    { "name": "version", "required": false, "default": "0.1.0" }
+  ],
+  "nodes": [
+    {
+      "name": "lint",
+      "title": "Lint {{repo}} for {{version}}",
+      "description": "Run the lint gate over {{repo}} and fail the release on any new warning.",
+      "kind": "gate",
+      "priority": 1,
+      "labels": ["release", "lint"]
+    },
+    {
+      "name": "test",
+      "title": "Test {{repo}} for {{version}}",
+      "description": "Run the full test suite for {{repo}} {{version}} and keep the receipt.",
+      "kind": "gate",
+      "priority": 1,
+      "labels": ["release", "test"]
+    },
+    {
+      "name": "certify",
+      "title": "Certify {{repo}} {{version}}",
+      "description": "Run the certification gate for {{repo}} and record the witness for {{version}}.",
+      "kind": "gate",
+      "priority": 1,
+      "labels": ["release", "certify"]
+    },
+    {
+      "name": "tag-release",
+      "title": "Tag {{version}} in {{repo}}",
+      "description": "Tag {{version}} in {{repo}} and push the release ref.",
+      "kind": "chore",
+      "priority": 2,
+      "labels": ["release", "tag"]
+    }
+  ],
+  "edges": [
+    { "from": "lint", "to": "test", "relation": "blocks" },
+    { "from": "test", "to": "certify", "relation": "blocks" },
+    { "from": "certify", "to": "tag-release", "relation": "blocks" }
+  ]
+}
+"""
+}
+
+/// reproduce -> enumerate-siblings -> fix-seam -> absence-gate.
+pub fn fpre_class_defect_repair_source() -> str {
+    """
+{
+  "schema": 1,
+  "name": "class-of-defect-repair",
+  "variables": [
+    { "name": "defect", "required": false, "default": "the reported defect" },
+    { "name": "seam", "required": false, "default": "the shared seam" }
+  ],
+  "nodes": [
+    {
+      "name": "reproduce",
+      "title": "Reproduce {{defect}}",
+      "description": "Write the failing probe that shows {{defect}} failing at {{seam}}.",
+      "kind": "bug",
+      "priority": 0,
+      "labels": ["class-repair", "reproduce"]
+    },
+    {
+      "name": "enumerate-siblings",
+      "title": "Enumerate sibling sites for {{defect}}",
+      "description": "List every other site with the same shape as {{defect}} near {{seam}}.",
+      "kind": "chore",
+      "priority": 1,
+      "labels": ["class-repair", "enumerate"]
+    },
+    {
+      "name": "fix-seam",
+      "title": "Fix {{seam}} once",
+      "description": "Apply one fix at {{seam}} that covers every enumerated sibling of {{defect}}.",
+      "kind": "bug",
+      "priority": 1,
+      "labels": ["class-repair", "fix"]
+    },
+    {
+      "name": "absence-gate",
+      "title": "Absence-gate the guard for {{defect}}",
+      "description": "Add the mechanical check that proves {{defect}} cannot return through {{seam}}.",
+      "kind": "gate",
+      "priority": 2,
+      "labels": ["class-repair", "gate"]
+    }
+  ],
+  "edges": [
+    { "from": "reproduce", "to": "enumerate-siblings", "relation": "blocks" },
+    { "from": "enumerate-siblings", "to": "fix-seam", "relation": "blocks" },
+    { "from": "fix-seam", "to": "absence-gate", "relation": "blocks" }
+  ]
+}
+"""
+}
+
+/// setup-shadows -> port-modules -> combined-verify.
+pub fn fpre_parallel_port_wave_source() -> str {
+    """
+{
+  "schema": 1,
+  "name": "parallel-port-wave",
+  "variables": [
+    { "name": "target", "required": false, "default": "theseus" },
+    { "name": "modules", "required": false, "default": "store, graph, wisps" }
+  ],
+  "nodes": [
+    {
+      "name": "setup-shadows",
+      "title": "Set up shadows for {{modules}}",
+      "description": "Create one isolated shadow workspace per module in {{modules}}.",
+      "kind": "chore",
+      "priority": 0,
+      "labels": ["port", "setup"]
+    },
+    {
+      "name": "port-modules",
+      "title": "Port {{modules}} in parallel",
+      "description": "Port each module of {{modules}} inside its own shadow without touching shared files.",
+      "kind": "feature",
+      "priority": 1,
+      "labels": ["port", "parallel"]
+    },
+    {
+      "name": "combined-verify",
+      "title": "Combined verify against {{target}}",
+      "description": "Merge the ported {{modules}} shadows and run check plus test against {{target}}.",
+      "kind": "gate",
+      "priority": 2,
+      "labels": ["port", "verify"]
+    }
+  ],
+  "edges": [
+    { "from": "setup-shadows", "to": "port-modules", "relation": "blocks" },
+    { "from": "port-modules", "to": "combined-verify", "relation": "blocks" }
+  ]
+}
+"""
+}
+
+/// check-store + check-metrics -> report-digest. Every node is a wisp: the
+/// patrol is meant to be instantiated, run and burned as an ephemeral wisp set.
+pub fn fpre_health_patrol_source() -> str {
+    """
+{
+  "schema": 1,
+  "name": "health-patrol",
+  "variables": [
+    { "name": "store", "required": false, "default": "bankai.bdb" },
+    { "name": "window", "required": false, "default": "24h" }
+  ],
+  "nodes": [
+    {
+      "name": "check-store",
+      "title": "Check {{store}}",
+      "description": "Open {{store}} and report task count, revision lag and failed reads over {{window}}.",
+      "kind": "wisp",
+      "priority": 1,
+      "labels": ["patrol", "store"]
+    },
+    {
+      "name": "check-metrics",
+      "title": "Check metrics over {{window}}",
+      "description": "Read runtime metrics for the last {{window}} and flag regressions.",
+      "kind": "wisp",
+      "priority": 1,
+      "labels": ["patrol", "metrics"]
+    },
+    {
+      "name": "report-digest",
+      "title": "Report patrol digest for {{store}}",
+      "description": "Fold the store and metric findings for {{store}} into one digest over {{window}}.",
+      "kind": "wisp",
+      "priority": 2,
+      "labels": ["patrol", "digest"]
+    }
+  ],
+  "edges": [
+    { "from": "check-store", "to": "report-digest", "relation": "blocks" },
+    { "from": "check-metrics", "to": "report-digest", "relation": "blocks" }
+  ]
+}
+"""
+}
+
+/// The preset names, in install order.
+pub fn fpre_names() -> Vec<str> {
+    [
+        "release-ceremony",
+        "class-of-defect-repair",
+        "parallel-port-wave",
+        "health-patrol"
+    ]
+}
+
+/// The template JSON source for `name`, or `.None` for a name that is not a
+/// built-in preset — an unknown name is never silently mapped to a preset.
+pub fn fpre_get(name: str) -> Option<str> {
+    match name {
+        "release-ceremony" => .Some(fpre_release_ceremony_source())
+        "class-of-defect-repair" => .Some(fpre_class_defect_repair_source())
+        "parallel-port-wave" => .Some(fpre_parallel_port_wave_source())
+        "health-patrol" => .Some(fpre_health_patrol_source())
+        _ => .None
+    }
+}
+
+/// Register all four presets into `workspace`, in `fpre_names` order.
+/// Re-running is idempotent: identical source hashes equal, so each receipt
+/// reports `already_existed` rather than duplicating a template row.
+pub fn fpre_install_all(workspace: str) -> Result<Vec<str>, Wisp_Err>
+    needs { std.sys.Fs } {
+    let receipts = Vec.new<str>()
+    let names = fpre_names()
+    let i: u64 = 0
+    while i < names.len() {
+        if names.get_cloned(i) is .Some(name) {
+            let source = match fpre_get(name.clone()) {
+                .Some(s) => s
+                .None => return .Err(Wisp_Err { message: "unknown formula preset: ${name}" })
+            }
+            let receipt = mol_register_template(workspace, source)?
+            receipts.push(receipt)
+        }
+        i += 1
+    }
+    .Ok(receipts)
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+test "formula presets decode, validate and instantiate cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-fpre-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let names = fpre_names()
+        assert names.len() == 4
+        let i: u64 = 0
+        while i < names.len() {
+            if names.get_cloned(i) is .Some(name) {
+                assert fpre_get(name.clone()).is_some()
+                let source = fpre_get(name.clone()).unwrap_or("")
+                assert !source.is_empty()
+                let template = mol_decode_template(source.clone())?
+                assert template.name == name
+                let validated = mol_validate(template.clone())?
+                assert validated.nodes.len() >= 2
+                assert validated.edges.len() >= 1
+            }
+            i += 1
+        }
+        let receipts = fpre_install_all(ws)?
+        assert receipts.len() == 4
+        let k: u64 = 0
+        while k < receipts.len() {
+            if receipts.get_cloned(k) is .Some(receipt) {
+                assert receipt.contains("\"already_existed\":false")
+            }
+            k += 1
+        }
+        let now: i64 = 1000
+        let j: u64 = 0
+        while j < names.len() {
+            if names.get_cloned(j) is .Some(name) {
+                let instance = mol_instantiate(ws, name.clone(), [], "preset-${name}", now)?
+                assert instance.contains("\"already_existed\":false")
+                assert instance.contains("\"template_name\":\"${name}\"")
+                assert instance.contains("\"idempotency_key\":\"preset-${name}\"")
+            }
+            j += 1
+        }
+    }
+}
+
+test "formula presets refuse unknown names and reinstall idempotently" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-fpre-again-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let missing = fpre_get("no-such-preset")
+        assert missing.is_none()
+        let names = fpre_names()
+        assert names.contains("release-ceremony")
+        assert names.contains("class-of-defect-repair")
+        assert names.contains("parallel-port-wave")
+        assert names.contains("health-patrol")
+        let first = fpre_install_all(ws)?
+        let second = fpre_install_all(ws)?
+        assert first.len() == 4
+        assert second.len() == 4
+        let i: u64 = 0
+        while i < second.len() {
+            if second.get_cloned(i) is .Some(receipt) {
+                assert receipt.contains("\"already_existed\":true")
+            }
+            i += 1
+        }
+    }
+}

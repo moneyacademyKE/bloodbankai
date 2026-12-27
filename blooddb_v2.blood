@@ -1,0 +1,152 @@
+namespace bloodbankai
+
+// BloodDB Format-2 Git-for-agent-memory operations on top of `blooddb.command_ms`
+// + `std.sys.Stdio.Capture`: O(1) snapshots, isolated writable agent branches,
+// field-level diffs, guarded 3-way `--json-fields` merges, BM25 text search,
+// and full-file integrity verification — all inside one `.bdb` file.
+
+@derive(Eq)
+pub struct Bdb2Error {
+    pub message: str
+}
+
+priv fn bdb2_run(argv: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    provide { std.sys.Stdio.Capture } {
+        try {
+            blooddb.command_ms(argv.view_of(), false, 5000)?
+            let raw = std.sys.Stdio.CaptureControl.stdout_bytes()
+            std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => fail Bdb2Error { message: "blooddb output was not valid UTF-8" }
+            }
+        } catch {
+            blooddb.Error { code, details, .. } => {
+                let msg = if details.is_empty() { code.clone() } else { "${code}: ${details}" }
+                fail Bdb2Error { message: msg }
+            }
+            std.sys.IoError { path, .. } => fail Bdb2Error { message: "i/o error: ${path}" }
+            std.os.Errno { .. } => fail Bdb2Error { message: "os errno during blooddb command" }
+            _ => ?
+        }
+    }
+}
+
+/// Initialize a new Format-2 `.bdb` database file.
+pub fn bdb2_init(db_path: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    bdb2_run(["init", db_path.clone(), "--format", "v2"])?
+}
+
+/// Put a JSON document `value_json` under `id` on `branch` (or active branch if empty).
+pub fn bdb2_put(db_path: str, id: str, value_json: str, branch: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    if branch.is_empty() {
+        bdb2_run(["put", db_path.clone(), id.clone(), value_json.clone()])?
+    } else {
+        bdb2_run(["put", db_path.clone(), id.clone(), value_json.clone(), "--branch", branch.clone()])?
+    }
+}
+
+/// Get raw value for `id` on `branch` (optional) or `snapshot` (optional).
+pub fn bdb2_get(db_path: str, id: str, branch: str, snapshot: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    if !snapshot.is_empty() {
+        bdb2_run(["get", db_path.clone(), id.clone(), "--raw", "--snapshot", snapshot.clone()])?
+    } else if !branch.is_empty() {
+        bdb2_run(["get", db_path.clone(), id.clone(), "--raw", "--branch", branch.clone()])?
+    } else {
+        bdb2_run(["get", db_path.clone(), id.clone(), "--raw"])?
+    }
+}
+
+/// Create a lightweight O(1) named snapshot of the current database state.
+pub fn bdb2_snapshot_create(db_path: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    bdb2_run(["snapshot", db_path.clone(), "create", name.clone()])?
+}
+
+/// Create an isolated writable branch from `snapshot` (if non-empty) or current tip.
+pub fn bdb2_branch_create(db_path: str, name: str, from_snapshot: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    if from_snapshot.is_empty() {
+        bdb2_run(["branch", db_path.clone(), "create", name.clone()])?
+    } else {
+        bdb2_run(["branch", db_path.clone(), "create", name.clone(), "--snapshot", from_snapshot.clone()])?
+    }
+}
+
+/// Field-level diff between two branches (`from_branch` and `to_branch`).
+pub fn bdb2_diff(db_path: str, from_branch: str, to_branch: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    bdb2_run(["diff", db_path.clone(), from_branch.clone(), to_branch.clone(), "--values"])?
+}
+
+/// 3-way JSON-field merge of `source_branch` into `target_branch` (default `main`).
+pub fn bdb2_merge_json_fields(db_path: str, source_branch: str, target_branch: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    if target_branch.is_empty() {
+        bdb2_run(["merge", db_path.clone(), source_branch.clone(), "--json-fields"])?
+    } else {
+        bdb2_run(["merge", db_path.clone(), source_branch.clone(), "--branch", target_branch.clone(), "--json-fields"])?
+    }
+}
+
+/// Version-scoped BM25 lexical search over live text/JSON documents.
+pub fn bdb2_search_text(db_path: str, query: str, branch: str, snapshot: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    if !snapshot.is_empty() {
+        bdb2_run(["search", db_path.clone(), "--text", query.clone(), "--snapshot", snapshot.clone()])?
+    } else if !branch.is_empty() {
+        bdb2_run(["search", db_path.clone(), "--text", query.clone(), "--branch", branch.clone()])?
+    } else {
+        bdb2_run(["search", db_path.clone(), "--text", query.clone()])?
+    }
+}
+
+/// Full integrity verification of every page and commit group in `db_path`.
+pub fn bdb2_verify(db_path: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Bdb2Error } {
+    bdb2_run(["verify", db_path.clone()])?
+}
+
+test "bdb2 isolated agent branches, 3-way json-fields merge, snapshot time-travel, and search" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-v2-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let db = std.path.join(dir.path(), "agent.bdb")
+        let _ = bdb2_init(db.clone())?
+        let _ = bdb2_put(db.clone(), "task/bk-1", "{\"state\":\"open\",\"owner\":\"Sam\"}", "")?
+        let _ = bdb2_snapshot_create(db.clone(), "baseline")?
+        let _ = bdb2_branch_create(db.clone(), "agent-1", "baseline")?
+        // Agent-1 updates owner on its isolated branch while main updates state
+        let _ = bdb2_put(db.clone(), "task/bk-1", "{\"state\":\"open\",\"owner\":\"Jo\"}", "agent-1")?
+        let _ = bdb2_put(db.clone(), "task/bk-1", "{\"state\":\"done\",\"owner\":\"Sam\"}", "")?
+        let diff_out = bdb2_diff(db.clone(), "main", "agent-1")?
+        assert diff_out.contains("task/bk-1")
+        // 3-way JSON-field merge combines both non-conflicting field edits cleanly
+        let _ = bdb2_merge_json_fields(db.clone(), "agent-1", "")?
+        let merged = bdb2_get(db.clone(), "task/bk-1", "", "")?
+        assert merged.contains("\"owner\":\"Jo\"")
+        assert merged.contains("\"state\":\"done\"")
+        // Snapshot time-travel still returns the original baseline value
+        let snap = bdb2_get(db.clone(), "task/bk-1", "", "baseline")?
+        assert snap.contains("\"owner\":\"Sam\"")
+        assert snap.contains("\"state\":\"open\"")
+        // BM25 search finds the merged state on main and original state on baseline
+        let hit_main = bdb2_search_text(db.clone(), "done", "", "")?
+        assert hit_main.contains("task/bk-1")
+        let hit_snap = bdb2_search_text(db.clone(), "open", "", "baseline")?
+        assert hit_snap.contains("task/bk-1")
+        let _ = bdb2_verify(db)?
+    }
+}

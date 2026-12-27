@@ -1,0 +1,862 @@
+namespace bloodbankai
+
+// ─── human.blood ──────────────────────────────────────────────────────────
+//
+// Human-readable terminal rendering for BloodBankai, layered on the modules
+// that already own the facts:
+//
+//   types.blood     canonical Task / TaskStatus / TaskKind / Relationship
+//   duration.blood  dur_format_relative for every "5m ago"
+//   graph.blood     blocking-relation semantics (gph_is_blocking_relation)
+//   memory.blood    mem_Memory
+//
+// Everything here is pure rendering: no clock, no filesystem, no environment.
+// `now_ns` is a parameter on every function that prints an age, so the whole
+// surface is testable without freezing a wall clock.
+//
+// Glyphs are ASCII on purpose: `[ ] [~] [!] [x] [-]` survive every terminal,
+// every pipe and every log file without an encoding negotiation.
+//
+// Flat-namespace discipline: every helper carries the `hum_` prefix.
+
+// ─── widths ───────────────────────────────────────────────────────────────
+
+/// Title budget on a one-line task row.
+pub const hum_title_width: u64 = 44
+
+/// Title budget inside the dependency tree.
+pub const hum_tree_width: u64 = 40
+
+/// Body budget for a memory line.
+pub const hum_memory_width: u64 = 72
+
+/// Step-name budget on the pipeline bar.
+pub const hum_step_width: u64 = 24
+
+// ─── text plumbing ────────────────────────────────────────────────────────
+
+/// Lexicographic byte ordering, the one comparison `Vec.sort_by` wants.
+priv fn hum_str_cmp(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+        i += 1
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Decimal text for a signed integer.
+priv fn hum_i64_text(x: i64) -> str {
+    let s = std.text.with_capacity(24)
+    std.text.push_i64(mut s, x)
+    s
+}
+
+/// Decimal text for an unsigned count.
+priv fn hum_u64_text(x: u64) -> str {
+    let s = std.text.with_capacity(24)
+    std.text.push_u64(mut s, x)
+    s
+}
+
+/// `x` zero-padded on the left to `width`, so a plain lexical sort is the
+/// sort policy (`gph_sort_key` does the same for readiness).
+priv fn hum_pad_i64(x: i64, width: u64) -> str {
+    let body = hum_i64_text(x)
+    let parts = Vec.new<str>()
+    let n = body.len()
+    let i: u64 = 0
+    while i + n < width {
+        parts.push("0")
+        i += 1
+    }
+    parts.push(body.clone())
+    std.text.join(parts, "")
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, no marker.
+pub fn hum_clip_plain(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max)
+    text[0..cut].clone()
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, with `...` when
+/// anything was dropped.
+pub fn hum_clip(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let head = hum_clip_plain(text, max)
+    "${head}..."
+}
+
+/// Collapse newlines and tabs to plain spaces so one row stays one line.
+pub fn hum_one_line(text: str) -> str {
+    let a = text.replace("\n", " ").clone()
+    let b = a.replace("\r", " ").clone()
+    b.replace("\t", " ").clone()
+}
+
+/// `some` text, or a readable word when the option is absent.
+pub fn hum_opt_text(o: Option<str>) -> str {
+    match o {
+        .Some(v) => v.clone()
+        .None => "none"
+    }
+}
+
+/// `true` / `false` as words, so a field diff never prints a bare bool.
+pub fn hum_bool_text(b: bool) -> str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+// ─── 1. status badge ──────────────────────────────────────────────────────
+
+/// A stable ASCII glyph plus the canonical status name.
+pub fn hum_status_badge(s: TaskStatus) -> str {
+    let name = task_status_name(s)
+    let glyph = match s {
+        TaskStatus.Open => "[ ]"
+        TaskStatus.InProgress => "[~]"
+        TaskStatus.Blocked => "[!]"
+        TaskStatus.Completed => "[x]"
+        TaskStatus.Closed => "[-]"
+    }
+    "${glyph} ${name}"
+}
+
+// ─── 2. one task row ──────────────────────────────────────────────────────
+
+/// `P<n>` priority tag.
+pub fn hum_priority_tag(p: i64) -> str {
+    "P${hum_i64_text(p)}"
+}
+
+/// `5m ago` / `in 5m` for a timestamp relative to `now_ns`.
+pub fn hum_age(ts: i64, now_ns: i64) -> str {
+    dur_format_relative(now_ns - ts)
+}
+
+/// `#core #deps`, space-separated. Empty when the task has no labels.
+pub fn hum_label_tags(labels: Vec<str>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < labels.len() {
+        let l = labels[i].trim().clone()
+        if !l.is_empty() {
+            parts.push("#${l}")
+        }
+        i += 1
+    }
+    std.text.join(parts, " ")
+}
+
+/// One compact 1-line row: id, P<n>, badge, title, relative age, #labels.
+pub fn hum_render_task_row(t: Task, now_ns: i64) -> str {
+    let parts = Vec.new<str>()
+    parts.push(t.id.clone())
+    parts.push(hum_priority_tag(t.priority))
+    parts.push(hum_status_badge(t.status))
+    parts.push(hum_clip(hum_one_line(t.title.clone()), hum_title_width))
+    parts.push(hum_age(t.created_at, now_ns))
+    let tags = hum_label_tags(t.labels)
+    if !tags.is_empty() {
+        parts.push(tags.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+// ─── 3. task list ─────────────────────────────────────────────────────────
+
+/// One row per task, newline-joined. An empty list renders as the empty
+/// string: the caller owns the surrounding scaffolding.
+pub fn hum_render_task_list(tasks: Vec<Task>, now_ns: i64) -> str {
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        lines.push(hum_render_task_row(tasks[i], now_ns))
+        i += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+// ─── 4. history diff ──────────────────────────────────────────────────────
+
+/// One named, human-visible field of a task.
+@derive(Eq)
+pub struct hum_FieldValue {
+    pub field: str
+    pub value: str
+}
+
+/// One field-level transition between two revisions.
+@derive(Eq)
+pub struct hum_FieldChange {
+    pub field: str
+    pub from: str
+    pub to: str
+}
+
+/// The human-visible fields of a task, in a fixed display order. Comparing two
+/// snapshots positionally is the whole field-diff — no per-field special cases.
+pub fn hum_field_snapshot(t: Task) -> Vec<hum_FieldValue> {
+    let out = Vec.new<hum_FieldValue>()
+    out.push(hum_FieldValue { field: "status", value: task_status_name(t.status) })
+    out.push(hum_FieldValue { field: "assignee", value: hum_opt_text(t.assignee) })
+    out.push(hum_FieldValue { field: "priority", value: hum_priority_tag(t.priority) })
+    out.push(hum_FieldValue { field: "title", value: t.title.clone() })
+    out.push(hum_FieldValue { field: "parent", value: hum_opt_text(t.parent_id) })
+    out.push(hum_FieldValue { field: "kind", value: task_kind_name(t.kind) })
+    out.push(hum_FieldValue { field: "labels", value: hum_label_tags(t.labels) })
+    out.push(hum_FieldValue { field: "gate_satisfied", value: hum_bool_text(t.gate_satisfied) })
+    out
+}
+
+/// Every human-visible field that differs between two revisions.
+pub fn hum_field_changes(prev: Task, cur: Task) -> Vec<hum_FieldChange> {
+    let before = hum_field_snapshot(prev)
+    let after = hum_field_snapshot(cur)
+    let out = Vec.new<hum_FieldChange>()
+    let i: u64 = 0
+    while i < before.len() && i < after.len() {
+        if before[i].value != after[i].value {
+            out.push(hum_FieldChange {
+                field: before[i].field.clone(),
+                from: before[i].value.clone(),
+                to: after[i].value.clone()
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// A readable timeline of field transitions across revisions supplied oldest
+/// first. Revision 1 is the baseline; every later revision lists exactly what
+/// changed, or says plainly that nothing visible did.
+pub fn hum_render_history_diff(revs: Vec<Task>, now_ns: i64) -> str {
+    if revs.is_empty() {
+        return "(no history)"
+    }
+    let lines = Vec.new<str>()
+    let head = revs[0].id.clone()
+    lines.push("${head} (${hum_u64_text(revs.len())} revisions)")
+    let r: u64 = 0
+    while r < revs.len() {
+        let stamp = hum_age(revs[r].updated_at, now_ns)
+        let num = hum_u64_text(r + 1)
+        if r == 0 {
+            let badge = hum_status_badge(revs[r].status)
+            lines.push("  ${num}. ${stamp}  ${badge}  (baseline)")
+        } else {
+            let changes = hum_field_changes(revs[r - 1], revs[r])
+            if changes.is_empty() {
+                lines.push("  ${num}. ${stamp}  (no visible change)")
+            } else {
+                let parts = Vec.new<str>()
+                let j: u64 = 0
+                while j < changes.len() {
+                    let f = changes[j].field.clone()
+                    let from = changes[j].from.clone()
+                    let to = changes[j].to.clone()
+                    parts.push("${f} ${from} -> ${to}")
+                    j += 1
+                }
+                lines.push("  ${num}. ${stamp}  ${std.text.join(parts, "; ")}")
+            }
+        }
+        r += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+// ─── 5. memories ──────────────────────────────────────────────────────────
+
+/// First 8 hex chars of a content hash — a stable short id for a memory.
+pub fn hum_hash_short(h: bloodunison.Hash) -> str {
+    let hex = bloodunison.hash_to_hex(h)
+    hum_clip_plain(hex, 8)
+}
+
+/// A numbered memory digest, oldest-first as supplied, with age and short id.
+pub fn hum_render_memories(mems: Vec<mem_Memory>, now_ns: i64) -> str {
+    if mems.is_empty() {
+        return "(no memories)"
+    }
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < mems.len() {
+        let body = hum_clip(hum_one_line(mems[i].text.clone()), hum_memory_width)
+        let age = hum_age(mems[i].created_at, now_ns)
+        let short = hum_hash_short(mems[i].content_hash)
+        lines.push("${hum_u64_text(i + 1)}. ${age}  ${short}  ${body}")
+        i += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+// ─── 6. dependency / parent tree ──────────────────────────────────────────
+
+/// One edge below a node in the rendered tree.
+@derive(Eq)
+pub struct hum_TreeNode {
+    pub id: str
+    pub label: str
+}
+
+/// One pending line of the iterative tree walk.
+@derive(Eq)
+pub struct hum_Frame {
+    pub id: str
+    pub prefix: str
+    pub branch: str
+    pub label: str
+}
+
+/// Edges below `id`: parented children first, then dependents (tasks whose
+/// blocking relationship points at `id`), each labelled with its relation.
+pub fn hum_children_of(tasks: Vec<Task>, id: str) -> Vec<hum_TreeNode> {
+    let out = Vec.new<hum_TreeNode>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks[i].id != id {
+            match tasks[i].parent_id {
+                .Some(p) => {
+                    if p == id {
+                        out.push(hum_TreeNode { id: tasks[i].id.clone(), label: "child" })
+                    }
+                }
+                .None => {}
+            }
+            let j: u64 = 0
+            while j < tasks[i].relationships.len() {
+                let rel = tasks[i].relationships[j].relation
+                if gph_is_blocking_relation(rel) && tasks[i].relationships[j].target_id == id {
+                    out.push(hum_TreeNode {
+                        id: tasks[i].id.clone(),
+                        label: relation_type_name(rel)
+                    })
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// `id badge title` for one node, or a plain marker when the id is unknown.
+priv fn hum_node_summary(tasks: Vec<Task>, id: str) -> str {
+    match gph_find_index(tasks, id) {
+        .Some(idx) => {
+            let badge = hum_status_badge(tasks[idx].status)
+            let body = hum_clip(hum_one_line(tasks[idx].title.clone()), hum_tree_width)
+            "${tasks[idx].id.clone()} ${badge} ${body}"
+        }
+        .None => "${id.clone()} (not in task set)"
+    }
+}
+
+/// An ASCII tree rooted at `root_id`: parent links and blocking dependencies
+/// both hang below their target, each edge labelled with why it is there.
+/// Cycles print as `(cycle: <id>)` instead of recursing forever.
+pub fn hum_render_tree(tasks: Vec<Task>, root_id: str) -> str {
+    if gph_find_index(tasks, root_id).is_none() {
+        return "no such task: ${root_id}"
+    }
+    let lines = Vec.new<str>()
+    let visited = Vec.new<str>()
+    let stack = Vec.new<hum_Frame>()
+    stack.push(hum_Frame { id: root_id.clone(), prefix: "", branch: "", label: "" })
+    while stack.len() > 0 {
+        let frame = stack.pop() ?? hum_Frame { id: "", prefix: "", branch: "", label: "" }
+        if gph_member(visited, frame.id.clone()) {
+            lines.push("${frame.prefix.clone()}${frame.branch.clone()}(cycle: ${frame.id.clone()})")
+        } else {
+            visited.push(frame.id.clone())
+            let summary = hum_node_summary(tasks, frame.id.clone())
+            let tag = if frame.label.is_empty() {
+                ""
+            } else {
+                "${frame.label.clone()}: "
+            }
+            lines.push("${frame.prefix.clone()}${frame.branch.clone()}${tag}${summary}")
+            let kids = hum_children_of(tasks, frame.id.clone())
+            let cont = if frame.branch == "|-- " { "|   " } else { "    " }
+            let child_prefix = if frame.branch.is_empty() {
+                frame.prefix.clone()
+            } else {
+                "${frame.prefix.clone()}${cont}"
+            }
+            let k = kids.len()
+            while k > 0 {
+                k -= 1
+                let branch = if k + 1 == kids.len() { "`-- " } else { "|-- " }
+                stack.push(hum_Frame {
+                    id: kids[k].id.clone(),
+                    prefix: child_prefix.clone(),
+                    branch: branch.clone(),
+                    label: kids[k].label.clone()
+                })
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ─── 7. pipeline bar ──────────────────────────────────────────────────────
+
+/// The pipeline word for a status: done / active / open / blocked / closed.
+pub fn hum_pipeline_state(s: TaskStatus) -> str {
+    match s {
+        TaskStatus.Completed => "done"
+        TaskStatus.InProgress => "active"
+        TaskStatus.Open => "open"
+        TaskStatus.Blocked => "blocked"
+        TaskStatus.Closed => "closed"
+    }
+}
+
+/// One pipeline step: `name [state]`.
+pub fn hum_pipeline_step(t: Task) -> str {
+    let name = hum_clip(hum_one_line(t.title.clone()), hum_step_width)
+    "${name} [${hum_pipeline_state(t.status)}]"
+}
+
+/// Tie-break inside a pipeline: policy priority first, then id.
+priv fn hum_pipeline_key(t: Task) -> str {
+    let parts = Vec.new<str>()
+    parts.push(hum_pad_i64(t.priority + 1000000, 8))
+    parts.push("|")
+    parts.push(t.id.clone())
+    std.text.join(parts, "")
+}
+
+/// True when every blocking dependency of `id` that belongs to the pipeline
+/// has already been emitted to `done`.
+priv fn hum_deps_emitted(tasks: Vec<Task>, id: str, done: Vec<str>, pool: Vec<str>) -> bool {
+    let idx = match gph_find_index(tasks, id) {
+        .Some(i) => i
+        .None => return true
+    }
+    let ok = true
+    let j: u64 = 0
+    while j < tasks[idx].relationships.len() && ok {
+        let rel = tasks[idx].relationships[j].relation
+        if gph_is_blocking_relation(rel) {
+            let target = tasks[idx].relationships[j].target_id.clone()
+            if gph_member(pool, target.clone()) && !gph_member(done, target.clone()) {
+                ok = false
+            }
+        }
+        j += 1
+    }
+    ok
+}
+
+/// Task ids in pipeline order: dependencies before dependents, ties broken by
+/// priority then id. A dependency cycle falls back to policy order for the
+/// remainder so a bar always renders instead of hanging.
+pub fn hum_pipeline_order(tasks: Vec<Task>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        keys.push(hum_pipeline_key(tasks[i]))
+        i += 1
+    }
+    keys.sort()
+    let ordered = Vec.new<str>()
+    let j: u64 = 0
+    while j < keys.len() {
+        let parts = keys[j].split("|")
+        if parts.len() > 1 {
+            ordered.push(parts[1].clone())
+        }
+        j += 1
+    }
+    let out = Vec.new<str>()
+    while out.len() < ordered.len() {
+        let picked = false
+        let k: u64 = 0
+        while k < ordered.len() && !picked {
+            let id = ordered[k].clone()
+            if !gph_member(out, id.clone()) && hum_deps_emitted(tasks, id.clone(), out, ordered) {
+                out.push(id.clone())
+                picked = true
+            }
+            k += 1
+        }
+        if !picked {
+            let m: u64 = 0
+            while m < ordered.len() {
+                if !gph_member(out, ordered[m].clone()) {
+                    out.push(ordered[m].clone())
+                }
+                m += 1
+            }
+        }
+    }
+    out
+}
+
+/// A compact progress bar: `lint [done] -> test [active] -> certify [open]`.
+pub fn hum_render_pipeline(tasks: Vec<Task>) -> str {
+    if tasks.is_empty() {
+        return "(no tasks)"
+    }
+    let ordered = hum_pipeline_order(tasks)
+    let steps = Vec.new<str>()
+    let i: u64 = 0
+    while i < ordered.len() {
+        match gph_find_index(tasks, ordered[i].clone()) {
+            .Some(idx) => steps.push(hum_pipeline_step(tasks[idx]))
+            .None => {}
+        }
+        i += 1
+    }
+    std.text.join(steps, " -> ")
+}
+
+// ─── test scaffolding ─────────────────────────────────────────────────────
+
+priv fn hum_test_task(id: str, title: str, status: TaskStatus, priority: i64, created_at: i64) -> Task {
+    Task {
+        id: id.clone(),
+        title: title.clone(),
+        description: "",
+        status: status.clone(),
+        assignee: .None,
+        priority: priority,
+        created_at: created_at,
+        updated_at: created_at,
+        relationships: [],
+        labels: [],
+        content_hash: bloodunison.hash_str(id),
+        parent_id: .None,
+        kind: TaskKind.DefaultTask,
+        defer_until: .None,
+        closure_reason: .None,
+        gate_due: .None,
+        gate_satisfied: false,
+        claim_lease_expires_at: .None
+    }
+}
+
+priv fn hum_test_task_as(id: str, title: str, status: TaskStatus, priority: i64, assignee: Option<str>, updated_at: i64) -> Task {
+    Task {
+        id: id.clone(),
+        title: title.clone(),
+        description: "",
+        status: status.clone(),
+        assignee: gph_opt_clone(assignee),
+        priority: priority,
+        created_at: updated_at,
+        updated_at: updated_at,
+        relationships: [],
+        labels: [],
+        content_hash: bloodunison.hash_str(id),
+        parent_id: .None,
+        kind: TaskKind.DefaultTask,
+        defer_until: .None,
+        closure_reason: .None,
+        gate_due: .None,
+        gate_satisfied: false,
+        claim_lease_expires_at: .None
+    }
+}
+
+priv fn hum_test_task_dep(id: str, title: str, status: TaskStatus, priority: i64, target: str, rel: RelationType) -> Task {
+    let rels = Vec.new<Relationship>()
+    rels.push(Relationship { target_id: target.clone(), relation: rel.clone() })
+    Task {
+        id: id.clone(),
+        title: title.clone(),
+        description: "",
+        status: status.clone(),
+        assignee: .None,
+        priority: priority,
+        created_at: 0,
+        updated_at: 0,
+        relationships: rels,
+        labels: [],
+        content_hash: bloodunison.hash_str(id),
+        parent_id: .None,
+        kind: TaskKind.DefaultTask,
+        defer_until: .None,
+        closure_reason: .None,
+        gate_due: .None,
+        gate_satisfied: false,
+        claim_lease_expires_at: .None
+    }
+}
+
+priv fn hum_test_task_child(id: str, status: TaskStatus, parent: str) -> Task {
+    Task {
+        id: id.clone(),
+        title: "child ${id.clone()}",
+        description: "",
+        status: status.clone(),
+        assignee: .None,
+        priority: 1,
+        created_at: 0,
+        updated_at: 0,
+        relationships: [],
+        labels: [],
+        content_hash: bloodunison.hash_str(id),
+        parent_id: .Some(parent.clone()),
+        kind: TaskKind.DefaultTask,
+        defer_until: .None,
+        closure_reason: .None,
+        gate_due: .None,
+        gate_satisfied: false,
+        claim_lease_expires_at: .None
+    }
+}
+
+// ─── tests ────────────────────────────────────────────────────────────────
+
+test "hum_status_badge names every status with a stable ASCII glyph" {
+    assert hum_status_badge(TaskStatus.Open) == "[ ] open"
+    assert hum_status_badge(TaskStatus.InProgress) == "[~] in_progress"
+    assert hum_status_badge(TaskStatus.Blocked) == "[!] blocked"
+    assert hum_status_badge(TaskStatus.Completed) == "[x] completed"
+    assert hum_status_badge(TaskStatus.Closed) == "[-] closed"
+}
+
+test "hum_render_task_row packs id, priority, badge, title and age on one line" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let t = hum_test_task("bk-0001", "Boot bloodbankai", TaskStatus.Open, 2, now - 300 * dur_ns_per_sec)
+    assert hum_render_task_row(t, now) == "bk-0001 P2 [ ] open Boot bloodbankai 5m ago"
+}
+
+test "hum_render_task_row clips a long title and never breaks the line" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let long = "a title so long that it would wrap the terminal if we let it run on and on and on"
+    let t = hum_test_task("bk-0003", long, TaskStatus.Open, 1, now)
+    let row = hum_render_task_row(t, now)
+    assert row.contains("...")
+    assert row.len() < 120
+    let messy = hum_test_task("bk-0004", "line one\nline two\tend", TaskStatus.Open, 1, now)
+    let row2 = hum_render_task_row(messy, now)
+    assert row2.contains("line one line two end")
+}
+
+test "hum_label_tags renders hash tags and skips empties" {
+    let labels = Vec.new<str>()
+    labels.push("core")
+    labels.push("")
+    labels.push("deps")
+    assert hum_label_tags(labels) == "#core #deps"
+    let none = Vec.new<str>()
+    assert hum_label_tags(none) == ""
+    assert hum_priority_tag(0) == "P0"
+    assert hum_priority_tag(2) == "P2"
+}
+
+test "hum_render_task_list joins rows and stays empty for no tasks" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let tasks = Vec.new<Task>()
+    assert hum_render_task_list(tasks, now) == ""
+    let tasks2 = Vec.new<Task>()
+    tasks2.push(hum_test_task("bk-0001", "First", TaskStatus.Open, 2, now - 60 * dur_ns_per_sec))
+    tasks2.push(hum_test_task("bk-0002", "Second", TaskStatus.Completed, 1, now - 3600 * dur_ns_per_sec))
+    let body = hum_render_task_list(tasks2, now)
+    let lines = body.split("\n")
+    assert lines.len() == 2
+    assert lines[0] == "bk-0001 P2 [ ] open First 1m ago"
+    assert lines[1] == "bk-0002 P1 [x] completed Second 1h ago"
+}
+
+test "hum_field_changes reports status, assignee and priority transitions" {
+    let prev = hum_test_task_as("bk-0001", "Ship it", TaskStatus.Open, 2, .None, 100)
+    let cur = hum_test_task_as("bk-0001", "Ship it", TaskStatus.InProgress, 0, .Some("moe"), 200)
+    let changes = hum_field_changes(prev, cur)
+    assert changes.len() == 3
+    assert changes[0].field == "status"
+    assert changes[0].from == "open"
+    assert changes[0].to == "in_progress"
+    assert changes[1].field == "assignee"
+    assert changes[1].from == "none"
+    assert changes[1].to == "moe"
+    assert changes[2].field == "priority"
+    assert changes[2].from == "P2"
+    assert changes[2].to == "P0"
+    let same = hum_field_changes(prev, prev)
+    assert same.is_empty()
+}
+
+test "hum_field_changes reads a cleared assignee as moe -> none" {
+    let assigned = hum_test_task_as("bk-0001", "Ship it", TaskStatus.InProgress, 0, .Some("moe"), 100)
+    let cleared = hum_test_task_as("bk-0001", "Ship it", TaskStatus.Open, 2, .None, 200)
+    let changes = hum_field_changes(assigned, cleared)
+    assert changes.len() == 3
+    assert changes[1].from == "moe" && changes[1].to == "none"
+}
+
+test "hum_render_history_diff draws a readable timeline of transitions" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let revs = Vec.new<Task>()
+    revs.push(hum_test_task_as("bk-0001", "Ship it", TaskStatus.Open, 2, .None, now - 600 * dur_ns_per_sec))
+    revs.push(hum_test_task_as("bk-0001", "Ship it", TaskStatus.InProgress, 0, .Some("moe"), now - 300 * dur_ns_per_sec))
+    revs.push(hum_test_task_as("bk-0001", "Ship it", TaskStatus.Completed, 0, .Some("moe"), now - 60 * dur_ns_per_sec))
+    let body = hum_render_history_diff(revs, now)
+    let lines = body.split("\n")
+    assert lines.len() == 4
+    assert lines[0] == "bk-0001 (3 revisions)"
+    assert lines[1].contains("1. 10m ago")
+    assert lines[1].contains("(baseline)")
+    assert lines[1].contains("[ ] open")
+    assert lines[2].contains("2. 5m ago")
+    assert lines[2].contains("status open -> in_progress")
+    assert lines[2].contains("assignee none -> moe")
+    assert lines[2].contains("priority P2 -> P0")
+    assert lines[3].contains("3. 1m ago")
+    assert lines[3].contains("status in_progress -> completed")
+    assert !lines[3].contains("assignee")
+}
+
+test "hum_render_history_diff handles empties, repeats and missing histories" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let none = Vec.new<Task>()
+    assert hum_render_history_diff(none, now) == "(no history)"
+    let revs = Vec.new<Task>()
+    revs.push(hum_test_task_as("bk-0009", "Same", TaskStatus.Open, 1, .None, now - 60 * dur_ns_per_sec))
+    revs.push(hum_test_task_as("bk-0009", "Same", TaskStatus.Open, 1, .None, now - 30 * dur_ns_per_sec))
+    let body = hum_render_history_diff(revs, now)
+    assert body.contains("(no visible change)")
+    assert body.contains("bk-0009 (2 revisions)")
+}
+
+test "hum_render_memories numbers, ages and shortens each memory" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let empty = Vec.new<mem_Memory>()
+    assert hum_render_memories(empty, now) == "(no memories)"
+    let mems = Vec.new<mem_Memory>()
+    mems.push(mem_new("first insight", now - 60 * dur_ns_per_sec))
+    mems.push(mem_new("second insight", now - 7200 * dur_ns_per_sec))
+    let hex = hum_hash_short(mem_new("first insight", now - 60 * dur_ns_per_sec).content_hash)
+    assert hex.len() == 8
+    let body = hum_render_memories(mems, now)
+    let lines = body.split("\n")
+    assert lines.len() == 2
+    assert lines[0] == "1. 1m ago  ${hex}  first insight"
+    assert lines[1].contains("2. 2h ago")
+    assert lines[1].contains("second insight")
+}
+
+test "hum_render_memories clips a long memory body" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < 20 {
+        parts.push("this memory goes on and on ")
+        i += 1
+    }
+    let mems = Vec.new<mem_Memory>()
+    mems.push(mem_new(std.text.join(parts, ""), now))
+    let line = hum_render_memories(mems, now)
+    assert line.contains("...")
+    assert line.len() < 140
+}
+
+test "hum_render_tree hangs children and dependents under the root" {
+    let tasks = Vec.new<Task>()
+    tasks.push(hum_test_task("epic", "Ship w6", TaskStatus.Open, 1, 0))
+    tasks.push(hum_test_task_child("kid-a", TaskStatus.InProgress, "epic"))
+    tasks.push(hum_test_task_dep("step-b", "Certify", TaskStatus.Open, 2, "epic", RelationType.Blocks))
+    let body = hum_render_tree(tasks, "epic")
+    let lines = body.split("\n")
+    assert lines.len() == 3
+    assert lines[0] == "epic [ ] open Ship w6"
+    assert lines[1] == "|-- child: kid-a [~] in_progress child kid-a"
+    assert lines[2] == "`-- blocks: step-b [ ] open Certify"
+}
+
+test "hum_render_tree indents grandchildren and survives cycles" {
+    let tasks = Vec.new<Task>()
+    tasks.push(hum_test_task("root", "Root", TaskStatus.Open, 1, 0))
+    tasks.push(hum_test_task_child("mid", TaskStatus.Open, "root"))
+    tasks.push(hum_test_task_child("leaf", TaskStatus.Open, "mid"))
+    let body = hum_render_tree(tasks, "root")
+    let lines = body.split("\n")
+    assert lines.len() == 3
+    assert lines[1] == "`-- child: mid [ ] open child mid"
+    assert lines[2] == "    `-- child: leaf [ ] open child leaf"
+    let cyclic = Vec.new<Task>()
+    cyclic.push(hum_test_task_child("a", TaskStatus.Open, "b"))
+    cyclic.push(hum_test_task_child("b", TaskStatus.Open, "a"))
+    let looped = hum_render_tree(cyclic, "a")
+    assert looped.contains("(cycle: a)")
+    let alone = Vec.new<Task>()
+    alone.push(hum_test_task("only", "Only", TaskStatus.Open, 1, 0))
+    assert hum_render_tree(alone, "ghost") == "no such task: ghost"
+}
+
+test "hum_render_tree names a dependent's relation and handles a missing target" {
+    let tasks = Vec.new<Task>()
+    tasks.push(hum_test_task("root", "Root", TaskStatus.Open, 1, 0))
+    tasks.push(hum_test_task_dep("waiter", "Waits", TaskStatus.Blocked, 2, "root", RelationType.WaitsFor))
+    let body = hum_render_tree(tasks, "root")
+    assert body.contains("waits_for: waiter [!] blocked Waits")
+}
+
+test "hum_render_pipeline orders a dependency chain and marks states" {
+    let tasks = Vec.new<Task>()
+    tasks.push(hum_test_task_dep("certify", "certify", TaskStatus.Open, 1, "test", RelationType.Blocks))
+    tasks.push(hum_test_task_dep("test", "test", TaskStatus.InProgress, 1, "lint", RelationType.Blocks))
+    tasks.push(hum_test_task("lint", "lint", TaskStatus.Completed, 1, 0))
+    assert hum_render_pipeline(tasks) == "lint [done] -> test [active] -> certify [open]"
+}
+
+test "hum_render_pipeline breaks ties by priority then id and empties cleanly" {
+    let none = Vec.new<Task>()
+    assert hum_render_pipeline(none) == "(no tasks)"
+    let tasks = Vec.new<Task>()
+    tasks.push(hum_test_task("a", "slow", TaskStatus.Blocked, 2, 0))
+    tasks.push(hum_test_task("b", "fast", TaskStatus.Closed, 0, 0))
+    assert hum_render_pipeline(tasks) == "fast [closed] -> slow [blocked]"
+}
+
+test "hum_pipeline_order terminates on a dependency cycle" {
+    let tasks = Vec.new<Task>()
+    tasks.push(hum_test_task_dep("a", "a", TaskStatus.Open, 1, "b", RelationType.Blocks))
+    tasks.push(hum_test_task_dep("b", "b", TaskStatus.Open, 1, "a", RelationType.Blocks))
+    let order = hum_pipeline_order(tasks)
+    assert order.len() == 2
+    assert order[0] == "a"
+    assert order[1] == "b"
+}
+
+test "hum helpers clip on character boundaries without trapping" {
+    assert hum_clip_plain("abcdef", 3) == "abc"
+    assert hum_clip_plain("ab", 10) == "ab"
+    assert hum_clip("abcdef", 3) == "abc..."
+    assert hum_clip("abc", 3) == "abc"
+    assert hum_clip("abcdef", 0) == "..."
+    assert hum_one_line("a\nb\tc") == "a b c"
+    assert hum_opt_text(.None) == "none"
+    assert hum_opt_text(.Some("moe")) == "moe"
+    assert hum_bool_text(true) == "true"
+    assert hum_bool_text(false) == "false"
+}

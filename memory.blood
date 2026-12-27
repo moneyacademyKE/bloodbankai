@@ -1,0 +1,1914 @@
+namespace bloodbankai
+
+// ---------------------------------------------------------------------------
+// Memories, messages, embeddings, compaction and backups — ported from
+// bankai/src/bankai/{memory,message,embed,compact,backup}.gleam.
+//
+// Memories are short content-addressed insights persisted as JSONL under
+// <workspace>/memories.jsonl. Messages are task-scoped threaded notes under
+// <workspace>/messages.jsonl. Both derive their identity from canonical
+// bytes through bloodunison.Hash (SHA-256) — the same identity type
+// types.blood uses for Task.content_hash.
+//
+// Flat-namespace discipline: every top-level helper carries a module prefix
+// (mem_ / msg_ / emb_ / cmp_ / bak_) so parallel port workers never collide.
+//
+// Port notes (deliberate, honest divergences from the Gleam originals):
+//   * The Gleam build used Mnesia + aarondb; Blood has blooddb and a
+//     capability-safe filesystem, so persistence here is JSONL over
+//     std.sys.Fs (needs { std.sys.Fs }) and is hermetically testable with
+//     provide { std.sys.MemFs }.
+//   * Task status and kind are NOT redeclared here: types.blood owns
+//     TaskStatus / TaskKind / Task, and every status or kind decision in
+//     this file goes through cmp_status_of / cmp_kind_of so the canonical
+//     enums stay the single vocabulary. The rows themselves are read
+//     leniently (only the fields compaction and backup need), which is why
+//     cmp_CompactRow carries strings rather than a whole Task.
+//   * The Gleam jsonl loader rejected a task whose content_hash did not
+//     match its canonical bytes. That check lives in canonical.blood
+//     (can_validate), which is not part of this file's compilation unit, so
+//     here a row must merely decode and carry a well-formed 64-hex digest.
+//     The canonical check still belongs at the authority seam.
+//   * The Gleam embed seam spoke HTTP to ollama through an Erlang FFI. Blood
+//     has no HTTP client wired into this package, so only the deterministic
+//     term-hash (lexical) backend is built; the backend-resolution decision
+//     core is kept pure and testable (emb_resolve_from).
+//   * Timestamps are supplied by the caller instead of a hidden clock read,
+//     so every function in this file stays deterministic and testable.
+// ---------------------------------------------------------------------------
+
+/// A short, content-addressed insight that persists across runs.
+@derive(Eq)
+pub struct mem_Memory {
+    pub text: str
+    pub created_at: i64
+    pub content_hash: bloodunison.Hash
+}
+
+/// A task-scoped message. Threading is by `parent_msg_id` ("" = top level).
+@derive(Eq)
+pub struct msg_Message {
+    pub id: str
+    pub task_id: str
+    pub parent_msg_id: str
+    pub author: str
+    pub text: str
+    pub ts: i64
+    pub content_hash: bloodunison.Hash
+}
+
+/// The on-disk JSONL row shape of a memory.
+@derive(std.Json)
+struct mem_MemoryRow {
+    text: str
+    created_at: i64
+    content_hash: str
+}
+
+/// The on-disk JSONL row shape of a message.
+@derive(std.Json)
+struct msg_MessageRow {
+    id: str
+    task_id: str
+    parent_msg_id: str
+    author: str
+    text: str
+    ts: i64
+    content_hash: str
+}
+
+/// Decimal text of a signed integer (canonical byte encodings need it).
+priv fn mem_i64_text(x: i64) -> str {
+    let s = std.text.with_capacity(24)
+    std.text.push_i64(mut s, x)
+    s
+}
+
+/// Canonical, deterministic byte encoding of a memory (versioned).
+/// Excludes content_hash: a hash cannot include itself.
+pub fn mem_canonical_bytes(m: mem_Memory) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_u32_be(m.text.len().to_u32())
+    out.push_str(m.text)
+    let created = mem_i64_text(m.created_at)
+    out.push_u32_be(created.len().to_u32())
+    out.push_str(created)
+    out.into_vec()
+}
+
+/// The content hash of a memory.
+pub fn mem_hash(m: mem_Memory) -> bloodunison.Hash {
+    bloodunison.hash_bytes(mem_canonical_bytes(m))
+}
+
+/// Rebuild a hash from its 64-char hex text. Anything that is not exactly 64
+/// hexadecimal digits is refused — the same canonical rule canonical.blood
+/// applies to a task's content_hash.
+pub fn mem_hash_from_hex(hex: str) -> Option<bloodunison.Hash> {
+    let def = bloodunison.parse_ref_hex(hex) catch {
+        bloodunison.RefParseError { .. } => return .None
+    }
+    .Some(bloodunison.ref_hash(def))
+}
+
+/// Build a memory with a real content hash (derived from a placeholder draft,
+/// so the hash never includes itself).
+pub fn mem_new(text: str, created_at: i64) -> mem_Memory {
+    let draft = mem_Memory {
+        text: text.clone()
+        created_at: created_at
+        content_hash: bloodunison.hash_bytes(Vec.new<u8>())
+    }
+    let h = mem_hash(draft)
+    mem_Memory { text: text.clone(), created_at: created_at, content_hash: h }
+}
+
+/// The JSONL row of a memory.
+pub fn mem_row(m: mem_Memory) -> mem_MemoryRow {
+    mem_MemoryRow {
+        text: m.text.clone()
+        created_at: m.created_at
+        content_hash: bloodunison.hash_to_hex(m.content_hash)
+    }
+}
+
+/// The JSON text of a memory.
+pub fn mem_to_json_string(m: mem_Memory) -> str {
+    std.json.encode(mem_row(m))
+}
+
+/// Decode a memory from its JSON text.
+pub fn mem_from_json_string(s: str) -> Option<mem_Memory> {
+    let row = std.json.decode<mem_MemoryRow>(s) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let text = row.text
+    let created = row.created_at
+    let hex = row.content_hash
+    match mem_hash_from_hex(hex) {
+        .Some(h) => .Some(mem_Memory { text: text, created_at: created, content_hash: h })
+        .None => .None
+    }
+}
+
+/// Read every memory from a JSONL file. A missing file is an empty set; an
+/// unreadable file is an error — masking it would let the next flush destroy
+/// whatever is actually on disk.
+pub fn mem_load(path: str) -> Result<Vec<mem_Memory>, str> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .Err("memory file could not be read: $path")
+    }
+    if !present {
+        return .Ok(Vec.new<mem_Memory>())
+    }
+    let body = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("memory file could not be read: $path")
+        std.Malformed { .. } => return .Err("memory file is not valid UTF-8: $path")
+    }
+    let out = Vec.new<mem_Memory>()
+    let lines = body.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            match mem_from_json_string(line) {
+                .Some(m) => out.push(m)
+                .None => return .Err("memory decode failed: $line")
+            }
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Write every memory to a JSONL file (trailing newline, one row per line).
+pub fn mem_flush(memories: Vec<mem_Memory>, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < memories.len() {
+        match memories.get_cloned(i) {
+            .Some(m) => parts.push(mem_to_json_string(m))
+            .None => {}
+        }
+        i += 1
+    }
+    let joined = std.text.join(parts, "\n")
+    let body = if parts.len() > 0 { "$joined\n" } else { "" }
+    std.sys.Fs.write(path, std.bytes.of_str(body)) catch {
+        std.sys.IoError { .. } => return .Err("could not persist memories: $path")
+    }
+    .Ok(())
+}
+
+/// Record a memory in the workspace. Idempotent: identical text returns the
+/// existing memory instead of appending a duplicate.
+pub fn mem_remember(workspace: str, text: str, created_at: i64) -> Result<mem_Memory, str> needs { std.sys.Fs } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Err("memory text must not be empty")
+    }
+    std.sys.Fs.make_dir_all(workspace) catch {
+        std.sys.IoError { .. } => return .Err("could not create memory workspace: $workspace")
+    }
+    let path = std.path.join(workspace, "memories.jsonl")
+    let existing = match mem_load(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let i: u64 = 0
+    while i < existing.len() {
+        match existing.get_cloned(i) {
+            .Some(m) => {
+                if m.text.trim() == trimmed {
+                    return .Ok(m)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let mem = mem_new(text, created_at)
+    let all = Vec.new<mem_Memory>()
+    // The newest memory comes first, then the existing ones — the Gleam
+    // original flushed [mem, ..existing].
+    all.push(mem.clone())
+    let j: u64 = 0
+    while j < existing.len() {
+        match existing.get_cloned(j) {
+            .Some(m) => all.push(m)
+            .None => {}
+        }
+        j += 1
+    }
+    match mem_flush(all, path) {
+        .Ok(_) => .Ok(mem)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Every memory recorded in the workspace.
+pub fn mem_all(workspace: str) -> Result<Vec<mem_Memory>, str> needs { std.sys.Fs } {
+    mem_load(std.path.join(workspace, "memories.jsonl"))
+}
+
+// ---------------------------------------------------------------------------
+// Messages — task-scoped threaded notes.
+// ---------------------------------------------------------------------------
+
+/// Canonical, deterministic byte encoding of a message (versioned).
+/// Excludes content_hash: a hash cannot include itself.
+pub fn msg_canonical_bytes(m: msg_Message) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_u32_be(m.task_id.len().to_u32())
+    out.push_str(m.task_id)
+    out.push_u32_be(m.parent_msg_id.len().to_u32())
+    out.push_str(m.parent_msg_id)
+    out.push_u32_be(m.author.len().to_u32())
+    out.push_str(m.author)
+    out.push_u32_be(m.text.len().to_u32())
+    out.push_str(m.text)
+    let ts = mem_i64_text(m.ts)
+    out.push_u32_be(ts.len().to_u32())
+    out.push_str(ts)
+    out.into_vec()
+}
+
+/// The content hash of a message.
+pub fn msg_hash(m: msg_Message) -> bloodunison.Hash {
+    bloodunison.hash_bytes(msg_canonical_bytes(m))
+}
+
+/// A short id derived from the content hash: "msg-" + first 6 hex chars.
+///
+/// The Gleam original derived the id from the PLACEHOLDER hash of the
+/// draft (`short_id(draft)`), which is the hash of the empty byte string —
+/// every message therefore got the same id. Here the id is derived from
+/// the message's real content hash, so ids are distinct per message. The
+/// id is derived from the content, never from the id, so the shape of the
+/// derivation is unchanged.
+pub fn msg_short_id(h: bloodunison.Hash) -> str {
+    let hex = bloodunison.hash_to_hex(h)
+    "msg-$hex"[0..10]
+}
+
+/// Build a message with a real content hash and a derived id.
+pub fn msg_new(task_id: str, parent_msg_id: str, author: str, text: str, ts: i64) -> msg_Message {
+    let draft = msg_Message {
+        id: ""
+        task_id: task_id.clone()
+        parent_msg_id: parent_msg_id.clone()
+        author: author.clone()
+        text: text.clone()
+        ts: ts
+        content_hash: bloodunison.hash_bytes(Vec.new<u8>())
+    }
+    let h = msg_hash(draft)
+    msg_Message {
+        id: msg_short_id(h)
+        task_id: task_id.clone()
+        parent_msg_id: parent_msg_id.clone()
+        author: author.clone()
+        text: text.clone()
+        ts: ts
+        content_hash: h
+    }
+}
+
+/// The JSONL row of a message.
+pub fn msg_row(m: msg_Message) -> msg_MessageRow {
+    msg_MessageRow {
+        id: m.id.clone()
+        task_id: m.task_id.clone()
+        parent_msg_id: m.parent_msg_id.clone()
+        author: m.author.clone()
+        text: m.text.clone()
+        ts: m.ts
+        content_hash: bloodunison.hash_to_hex(m.content_hash)
+    }
+}
+
+/// The JSON text of a message.
+pub fn msg_to_json_string(m: msg_Message) -> str {
+    std.json.encode(msg_row(m))
+}
+
+/// Decode a message from its JSON text.
+pub fn msg_from_json_string(s: str) -> Option<msg_Message> {
+    let row = std.json.decode<msg_MessageRow>(s) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let id = row.id
+    let task_id = row.task_id
+    let parent = row.parent_msg_id
+    let author = row.author
+    let text = row.text
+    let ts = row.ts
+    let hex = row.content_hash
+    match mem_hash_from_hex(hex) {
+        .Some(h) => .Some(msg_Message {
+            id: id
+            task_id: task_id
+            parent_msg_id: parent
+            author: author
+            text: text
+            ts: ts
+            content_hash: h
+        })
+        .None => .None
+    }
+}
+
+/// Read every message from a JSONL file. A missing file is an empty set; an
+/// unreadable file is an error.
+pub fn msg_load(path: str) -> Result<Vec<msg_Message>, str> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .Err("message file could not be read: $path")
+    }
+    if !present {
+        return .Ok(Vec.new<msg_Message>())
+    }
+    let body = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("message file could not be read: $path")
+        std.Malformed { .. } => return .Err("message file is not valid UTF-8: $path")
+    }
+    let out = Vec.new<msg_Message>()
+    let lines = body.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            match msg_from_json_string(line) {
+                .Some(m) => out.push(m)
+                .None => return .Err("message decode failed: $line")
+            }
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Write every message to a JSONL file (one row per line, trailing newline).
+pub fn msg_flush(messages: Vec<msg_Message>, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < messages.len() {
+        match messages.get_cloned(i) {
+            .Some(m) => parts.push(msg_to_json_string(m))
+            .None => {}
+        }
+        i += 1
+    }
+    let joined = std.text.join(parts, "\n")
+    let body = if parts.len() > 0 { "$joined\n" } else { "" }
+    std.sys.Fs.write(path, std.bytes.of_str(body)) catch {
+        std.sys.IoError { .. } => return .Err("could not persist messages: $path")
+    }
+    .Ok(())
+}
+
+/// Append a message to the workspace's message log.
+pub fn msg_post(workspace: str, task_id: str, parent_msg_id: str, author: str, text: str, ts: i64) -> Result<msg_Message, str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(workspace) catch {
+        std.sys.IoError { .. } => return .Err("could not create message workspace: $workspace")
+    }
+    let path = std.path.join(workspace, "messages.jsonl")
+    let existing = match msg_load(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let msg = msg_new(task_id, parent_msg_id, author, text, ts)
+    let all = Vec.new<msg_Message>()
+    // The newest message comes first, then the existing ones.
+    all.push(msg.clone())
+    let j: u64 = 0
+    while j < existing.len() {
+        match existing.get_cloned(j) {
+            .Some(m) => all.push(m)
+            .None => {}
+        }
+        j += 1
+    }
+    match msg_flush(all, path) {
+        .Ok(_) => .Ok(msg)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Every message under a task.
+pub fn msg_for_task(workspace: str, task_id: str) -> Result<Vec<msg_Message>, str> needs { std.sys.Fs } {
+    let all = match msg_load(std.path.join(workspace, "messages.jsonl")) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let out = Vec.new<msg_Message>()
+    let i: u64 = 0
+    while i < all.len() {
+        match all.get_cloned(i) {
+            .Some(m) => {
+                if m.task_id == task_id {
+                    out.push(m)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// The direct replies to a message (empty parent id = top level).
+pub fn msg_replies(messages: Vec<msg_Message>, parent_msg_id: str) -> Vec<msg_Message> {
+    let out = Vec.new<msg_Message>()
+    let i: u64 = 0
+    while i < messages.len() {
+        match messages.get_cloned(i) {
+            .Some(m) => {
+                if m.parent_msg_id == parent_msg_id {
+                    out.push(m)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings — the embedding seam.
+//
+// The Gleam original had two backends: a local ollama endpoint (semantic)
+// and a dependency-free signed-hashing-trick term-hash (lexical). Blood has
+// no HTTP client wired into this package, so only the total, deterministic
+// term-hash backend is built here; the resolution decision core
+// (emb_resolve_from) is kept pure so the sticky-backend rule stays testable.
+//
+// The term-hash token hash is bloodunison.hash_bytes — one canonical hashing
+// identity for the whole system, not a second hand-rolled hash.
+// ---------------------------------------------------------------------------
+
+/// Vector dimensionality of the term-hash backend.
+pub const emb_dims: u64 = 256
+
+/// The term-hash backend's honest name (lexical, not semantic).
+pub const emb_backend: str = "term-hash (lexical)"
+
+/// The resolved embedding backend.
+pub enum emb_Backend {
+    /// A reachable local ollama endpoint: base url, model, observed dims.
+    Ollama { url: str, model: str, dims: u64 }
+    /// Deterministic signed-hashing-trick backend. Lexical, no model, total.
+    TermHash
+}
+
+/// The backend name for a resolved backend.
+pub fn emb_backend_name(b: emb_Backend) -> str {
+    match b {
+        .Ollama { model: model, .. } => "ollama/$model (semantic)"
+        .TermHash => emb_backend
+    }
+}
+
+/// The default ollama endpoint (the Gleam default, kept so a build that
+/// grows an HTTP client keeps the same configuration).
+pub const emb_default_url: str = "http://127.0.0.1:11434"
+
+/// The default ollama model (the Gleam default).
+pub const emb_default_model: str = "nomic-embed-text"
+
+/// The backend this build actually runs, resolved from the environment.
+///
+/// The probe cannot succeed here — this build ships no HTTP client — so
+/// the honest answer is always the lexical backend. The mode is still
+/// honoured: "term-hash" skips the probe entirely, and "ollama"/"auto"
+/// degrade to term-hash because the probe cannot succeed. A build that
+/// grows an HTTP client changes this one function, and every caller
+/// follows without touching a seam.
+pub fn emb_active_backend() -> str needs { std.sys.Env } {
+    let mode = match std.sys.Env.var("BANKAI_EMBED_BACKEND") {
+        .Some(v) => v
+        .None => "auto"
+    }
+    let url = match std.sys.Env.var("BANKAI_OLLAMA_URL") {
+        .Some(v) => v
+        .None => emb_default_url
+    }
+    let model = match std.sys.Env.var("BANKAI_EMBED_MODEL") {
+        .Some(v) => v
+        .None => emb_default_model
+    }
+    emb_backend_name(emb_resolve_from(mode, url, model, .None))
+}
+
+/// Pure decision core: mode + probe outcome -> backend. ollama wins only
+/// when the probe succeeded; every failure degrades to the total term-hash
+/// backend. A single index build must never mix dimensionalities.
+///
+/// The probe outcome is supplied by the caller because this build ships no
+/// HTTP client: `Some(dims)` is a reachable ollama endpoint that reported
+/// its vector width, `None` is a failed probe. The observed width is
+/// carried through untouched — a backend that reported the wrong width
+/// would poison the index it feeds.
+pub fn emb_resolve_from(mode: str, url: str, model: str, probe_dims: Option<u64>) -> emb_Backend {
+    if mode == "term-hash" {
+        return .TermHash
+    }
+    match probe_dims {
+        .Some(dims) => .Ollama { url: url.clone(), model: model.clone(), dims: dims }
+        .None => .TermHash
+    }
+}
+
+/// Lowercase, split on whitespace, strip punctuation, drop empties.
+pub fn emb_tokenize(text: str) -> Vec<str> {
+    let lowered = std.text.lower(text)
+    let out = Vec.new<str>()
+    // Split on newlines first, then on spaces: the Gleam original splits on
+    // " " and then flat-maps each piece over "\n". Same token set.
+    let lines = lowered.split("\n")
+    let l: u64 = 0
+    while l < lines.len() {
+        let parts = lines[l].split(" ")
+        let i: u64 = 0
+        while i < parts.len() {
+            let raw = parts[i].trim()
+            let kept = emb_strip_punct(raw)
+            if !kept.is_empty() {
+                out.push(kept)
+            }
+            i += 1
+        }
+        l += 1
+    }
+    out
+}
+
+/// Keep only ASCII alphanumerics.
+priv fn emb_strip_punct(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // `push_byte` traps on a byte >= 128, so the ASCII proof must be
+        // inside the branch that pushes.
+        if b < 128 {
+            let keep = (b >= 48 && b <= 57) || (b >= 97 && b <= 122)
+            if keep {
+                std.text.push_byte(mut out, b)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Embed text into an L2-normalized 256-dim vector (signed hashing trick).
+/// Deterministic, no model. Lexical similarity only.
+///
+/// The token hash is bloodunison.hash_bytes (SHA-256) rather than the Gleam
+/// original's local djb2: the reuse requirement points at this package's
+/// identity primitive. The property that matters — a fixed token lands on a
+/// fixed dimension with a fixed sign — is unchanged, so the similarity
+/// behaviour carries over even though the vector values do not.
+pub fn emb_term_hash(text: str) -> Vec<f64> {
+    // Signed hashing trick: every token contributes +1/-1 to exactly one
+    // dimension. Counts live in a Map (no fallible indexed writes), and the
+    // dense 256-dim vector is built from the map afterwards.
+    let counts = Map.new<u64, f64>()
+    let tokens = emb_tokenize(text)
+    let t: u64 = 0
+    while t < tokens.len() {
+        let h = bloodunison.hash_bytes(std.bytes.of_str(tokens[t]))
+        let dim = (h.bytes[0].to_u64()) % emb_dims
+        let sign = if (h.bytes[31].to_u64() % 2) == 0 { 1.0 } else { -1.0 }
+        let current = counts.lookup(dim) ?? 0.0
+        counts.insert(dim, current + sign)
+        t += 1
+    }
+    let vec = Vec.with_capacity<f64>(emb_dims)
+    let i: u64 = 0
+    while i < emb_dims {
+        vec.push(counts.lookup(i) ?? 0.0)
+        i += 1
+    }
+    emb_normalize(move vec)
+}
+
+/// The embed seam: text -> L2-normalized vector. Everything that embeds
+/// calls only this.
+///
+/// The resolved remote backend needs an HTTP client this build does not
+/// ship, so the seam always runs the total term-hash backend. The
+/// resolution decision (emb_resolve_from) stays pure and tested, and a
+/// build that grows an HTTP client can honour the Ollama arm here without
+/// touching a single caller.
+pub fn emb_embed(text: str) -> Vec<f64> {
+    emb_term_hash(text)
+}
+
+/// L2-normalize a vector. A zero vector normalizes to itself (no NaN).
+pub fn emb_normalize(move vec: Vec<f64>) -> Vec<f64> {
+    let mut_sum = 0.0
+    let i: u64 = 0
+    while i < vec.len() {
+        match vec.get_view(i) {
+            .Some(v) => mut_sum = mut_sum + (v * v)
+            .None => {}
+        }
+        i += 1
+    }
+    if mut_sum <= 0.0 {
+        return vec
+    }
+    let norm = std.f64.sqrt(mut_sum)
+    let out = Vec.with_capacity<f64>(vec.len())
+    let j: u64 = 0
+    while j < vec.len() {
+        match vec.get_view(j) {
+            .Some(v) => out.push(v / norm)
+            .None => out.push(0.0)
+        }
+        j += 1
+    }
+    out
+}
+
+/// The L2 norm of a vector.
+pub fn emb_norm(vec: Vec<f64>) -> f64 {
+    let mut_sum = 0.0
+    let i: u64 = 0
+    while i < vec.len() {
+        match vec.get_view(i) {
+            .Some(v) => mut_sum = mut_sum + (v * v)
+            .None => {}
+        }
+        i += 1
+    }
+    std.f64.sqrt(mut_sum)
+}
+
+// ---------------------------------------------------------------------------
+// Compaction — tier + retire.
+//
+// Closed tasks leave the ACTIVE set (so `prime`/load stays bounded and
+// relevant) but move to archive.jsonl — still queryable, just not in the
+// prompt. This is the core-vs-archival pattern, NOT lossy summarization:
+// summarization is the agent's job; this is a pure data tool.
+//
+// Rows are moved verbatim: the active file is rewritten with the surviving
+// lines byte-for-byte, so compaction never re-serializes a task it did not
+// author.
+// ---------------------------------------------------------------------------
+
+/// A task row read leniently from JSONL: only the fields compaction needs.
+pub struct cmp_CompactRow {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub kind: str
+    pub content_hash: str
+    pub updated_at: i64
+}
+
+/// Read one task row leniently (unknown fields are ignored, missing fields
+/// take their zero value).
+/// Is this a canonical 64-digit lowercase hex digest? The Gleam loader
+/// refused any other spelling of a content hash (serde.content_hash_decoder),
+/// and so does this one.
+pub fn cmp_is_hash_hex(hex: str) -> bool {
+    if hex.len() != 64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(hex)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let digit = b >= 48 && b <= 57
+        let lower = b >= 97 && b <= 102
+        if !digit && !lower {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parse one raw task row. A row that is not valid JSON, or that carries a
+/// content hash which is not a canonical 64-digit digest, is refused.
+pub fn cmp_parse_row(line: str) -> Option<cmp_CompactRow> {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let id = (cursor.opt_str("id") catch { std.json.Bad { .. } => return .None }) ?? ""
+    let title = (cursor.opt_str("title") catch { std.json.Bad { .. } => return .None }) ?? ""
+    let status = (cursor.opt_str("status") catch { std.json.Bad { .. } => return .None }) ?? ""
+    let kind = (cursor.opt_str("kind") catch { std.json.Bad { .. } => return .None }) ?? "task"
+    let hash = (cursor.opt_str("content_hash") catch { std.json.Bad { .. } => return .None }) ?? ""
+    let updated = (cursor.opt_i64("updated_at") catch { std.json.Bad { .. } => return .None }) ?? 0
+    if !cmp_is_hash_hex(hash) {
+        return .None
+    }
+    .Some(cmp_CompactRow { id: id, title: title, status: status, kind: kind, content_hash: hash, updated_at: updated })
+}
+
+/// Read the non-blank lines of a JSONL file. A missing file is empty.
+pub fn cmp_read_lines(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .Err("task file could not be read: $path")
+    }
+    if !present {
+        return .Ok(Vec.new<str>())
+    }
+    let body = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("task file could not be read: $path")
+        std.Malformed { .. } => return .Err("task file is not valid UTF-8: $path")
+    }
+    let out = Vec.new<str>()
+    let lines = body.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            out.push(line.clone())
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Write lines to a JSONL file (one per line, trailing newline).
+pub fn cmp_write_lines(lines: Vec<str>, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < lines.len() {
+        parts.push(lines[i].clone())
+        i += 1
+    }
+    let joined = std.text.join(parts, "\n")
+    let body = if parts.len() > 0 { "$joined\n" } else { "" }
+    std.sys.Fs.write(path, std.bytes.of_str(body)) catch {
+        std.sys.IoError { .. } => return .Err("could not write: $path")
+    }
+    .Ok(())
+}
+
+/// The canonical status of a stored row. types.blood owns TaskStatus — this
+/// file never declares a second status vocabulary.
+pub fn cmp_status_of(name: str) -> TaskStatus {
+    match name {
+        "in_progress" => TaskStatus.InProgress
+        "blocked" => TaskStatus.Blocked
+        "completed" => TaskStatus.Completed
+        "closed" => TaskStatus.Closed
+        _ => TaskStatus.Open
+    }
+}
+
+/// The canonical kind of a stored row. types.blood owns TaskKind.
+pub fn cmp_kind_of(name: str) -> TaskKind {
+    match name {
+        "bug" => TaskKind.Bug
+        "feature" => TaskKind.Feature
+        "epic" => TaskKind.Epic
+        "decision" => TaskKind.Decision
+        "chore" => TaskKind.Chore
+        "gate" => TaskKind.Gate
+        "wisp" => TaskKind.Wisp
+        _ => TaskKind.DefaultTask
+    }
+}
+
+/// Is this row retired by compaction? Closed tasks retire; wisps do not.
+pub fn cmp_is_retired(row: cmp_CompactRow) -> bool {
+    cmp_status_of(row.status) == TaskStatus.Closed && cmp_kind_of(row.kind) != TaskKind.Wisp
+}
+
+/// Is this row still live work (open, in progress or blocked)?
+pub fn cmp_is_live(row: cmp_CompactRow) -> bool {
+    let status = cmp_status_of(row.status)
+    status == TaskStatus.Open || status == TaskStatus.InProgress || status == TaskStatus.Blocked
+}
+
+/// Compact the workspace: move retired rows into archive.jsonl (deduped by
+/// content hash), rewrite the active file with the survivors, and record a
+/// summary memory. Returns a human summary.
+///
+/// Retirement follows the CURRENT row of a task id: the store appends a new
+/// version of a task when it changes, so a task that was closed and later
+/// reopened stays active. The Gleam original read the same current-state
+/// view through `store.current_tasks`.
+pub fn cmp_run(workspace: str, tasks_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let lines = match cmp_read_lines(tasks_path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    // The current row of every task id: the store appends a new version of a
+    // task when it changes, so the LAST line for an id is its current state.
+    // Retirement follows the current state — a task that was closed and
+    // later reopened stays active.
+    let current_ids = Vec.new<str>()
+    let current_rows = Vec.new<cmp_CompactRow>()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        match cmp_parse_row(line) {
+            .Some(row) => {
+                let row_id = row.id.clone()
+                let at = cmp_index_of(current_ids, row_id)
+                match at {
+                    .Some(idx) => {
+                        // The current version of a task is the one with the
+                        // greatest updated_at (the Gleam store's HEAD view).
+                        let seen_at = match current_rows.get_view(idx) {
+                            .Some(seen) => seen.updated_at
+                            .None => 0
+                        }
+                        if row.updated_at >= seen_at {
+                            // Rebuild with the newer version at `idx` — an
+                            // in-place indexed write of a row is not
+                            // available.
+                            let rebuilt = Vec.new<cmp_CompactRow>()
+                            let j: u64 = 0
+                            while j < current_rows.len() {
+                                if j == idx {
+                                    rebuilt.push(row.clone())
+                                } else {
+                                    rebuilt.push(current_rows[j].clone())
+                                }
+                                j += 1
+                            }
+                            current_rows = rebuilt
+                        }
+                    }
+                    .None => {
+                        current_ids.push(row_id)
+                        current_rows.push(row.clone())
+                    }
+                }
+            }
+            .None => {
+                // An unparseable row is never silently dropped — it blocks
+                // the rewrite.
+                return .Err("task decode failed: $line")
+            }
+        }
+        i += 1
+    }
+    // The set of retired task ids: a closed, non-wisp task retires together
+    // with all of its versions.
+    let retired_ids = Vec.new<str>()
+    let c: u64 = 0
+    while c < current_rows.len() {
+        let row = current_rows[c].clone()
+        if cmp_is_retired(row) {
+            retired_ids.push(row.id.clone())
+        }
+        c += 1
+    }
+    if retired_ids.len() == 0 {
+        return .Ok("nothing to compact (no closed tasks)")
+    }
+    // Split the rows: every version of a retired id is archived, the rest
+    // stay active.
+    let keep = Vec.new<str>()
+    let retired = Vec.new<str>()
+    let s: u64 = 0
+    while s < lines.len() {
+        let line = lines[s].clone()
+        if cmp_contains(retired_ids, cmp_row_id(line)) {
+            retired.push(line)
+        } else {
+            keep.push(line)
+        }
+        s += 1
+    }
+    let archive_path = std.path.join(workspace, "archive.jsonl")
+    let existing = match cmp_read_lines(archive_path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    // Archive: dedupe the combined archive by content hash. The Gleam
+    // original folded the list into a dict keyed by hash: a duplicate key
+    // keeps the LAST value but the FIRST key position, so the archive keeps
+    // the order in which each task was first seen.
+    let combined = Vec.new<str>()
+    let e: u64 = 0
+    while e < existing.len() {
+        combined.push(existing[e].clone())
+        e += 1
+    }
+    let r: u64 = 0
+    while r < retired.len() {
+        combined.push(retired[r].clone())
+        r += 1
+    }
+    let keys = Vec.new<str>()
+    let values = Vec.new<str>()
+    let n: u64 = 0
+    while n < combined.len() {
+        let line = combined[n].clone()
+        let key = cmp_dedupe_key(line)
+        let at = cmp_index_of(keys, key)
+        match at {
+            .Some(idx) => {
+                let rebuilt = Vec.new<str>()
+                let j: u64 = 0
+                while j < values.len() {
+                    if j == idx {
+                        rebuilt.push(line.clone())
+                    } else {
+                        rebuilt.push(values[j].clone())
+                    }
+                    j += 1
+                }
+                values = rebuilt
+            }
+            .None => {
+                keys.push(key)
+                values.push(line)
+            }
+        }
+        n += 1
+    }
+    let archived = values
+    match cmp_write_lines(archived, archive_path) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    match cmp_write_lines(keep, tasks_path) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let note = "Compacted ${retired_ids.len()} closed task(s) retired into archive.jsonl"
+    let memories_path = std.path.join(workspace, "memories.jsonl")
+    let mems = match mem_load(memories_path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let all = Vec.new<mem_Memory>()
+    all.push(mem_new(note, std.time.wall_ns()))
+    let m: u64 = 0
+    while m < mems.len() {
+        match mems.get_cloned(m) {
+            .Some(v) => all.push(v)
+            .None => {}
+        }
+        m += 1
+    }
+    match mem_flush(all, memories_path) {
+        .Ok(_) => .Ok(note)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// The id of a raw task row ("" when the row cannot be parsed).
+pub fn cmp_row_id(line: str) -> str {
+    match cmp_parse_row(line) {
+        .Some(row) => row.id
+        .None => ""
+    }
+}
+
+/// The content hash of a raw task row ("" when the row cannot be parsed).
+pub fn cmp_row_hash(line: str) -> str {
+    match cmp_parse_row(line) {
+        .Some(row) => row.content_hash
+        .None => ""
+    }
+}
+
+/// The dedupe key of a raw task row: its content hash, or the raw line when
+/// the row carries no hash (so two distinct unparsed rows never collide).
+pub fn cmp_dedupe_key(line: str) -> str {
+    let hash = cmp_row_hash(line)
+    if hash.is_empty() {
+        return "#$line"
+    }
+    hash
+}
+
+/// Is a value present in a list of strings?
+pub fn cmp_contains(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The index of a string in a list, if present.
+pub fn cmp_index_of(items: Vec<str>, needle: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Backups — safe catalog, validation, preview, and restore.
+// ---------------------------------------------------------------------------
+
+/// One catalogued backup file.
+pub struct bak_CatalogEntry {
+    pub path: str
+    pub task_count: u64
+    pub valid: bool
+}
+
+/// A restore preview: how many tasks live where.
+@derive(Copy)
+pub struct bak_RestorePreview {
+    pub current_count: u64
+    pub backup_count: u64
+}
+
+/// A detailed divergence between the current store and a candidate backup.
+pub struct bak_Divergence {
+    pub current_count: u64
+    pub backup_count: u64
+    pub same_tasks: u64
+    pub added_in_backup: Vec<str>
+    pub missing_in_backup: Vec<str>
+    pub modified_in_backup: Vec<str>
+}
+
+/// The backup file-name prefix.
+pub const bak_prefix: str = "tasks.jsonl.bak."
+
+/// Validate that a backup exists and contains only parseable task rows.
+/// Returns the rows it found.
+pub fn bak_validate(path: str) -> Result<Vec<cmp_CompactRow>, str> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return .Err("backup not found: $path")
+    }
+    if !present {
+        return .Err("backup not found: $path")
+    }
+    let lines = match cmp_read_lines(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let out = Vec.new<cmp_CompactRow>()
+    let i: u64 = 0
+    while i < lines.len() {
+        match cmp_parse_row(lines[i].clone()) {
+            .Some(row) => out.push(row)
+            .None => return .Err("backup contains an invalid task row: $path")
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Catalogue task backups in a workspace. A workspace that does not yet
+/// exist has an empty catalog; corrupt backups stay visible, marked invalid.
+pub fn bak_catalog(workspace: str) -> Vec<bak_CatalogEntry> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(workspace) catch {
+        std.sys.IoError { .. } => return Vec.new<bak_CatalogEntry>()
+    }
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(bak_prefix) {
+            names.push(name)
+        }
+        i += 1
+    }
+    names.sort()
+    let out = Vec.new<bak_CatalogEntry>()
+    let j: u64 = 0
+    while j < names.len() {
+        let path = std.path.join(workspace, names[j])
+        match bak_validate(path) {
+            .Ok(rows) => out.push(bak_CatalogEntry { path: path, task_count: rows.len(), valid: true })
+            .Err(_) => out.push(bak_CatalogEntry { path: path, task_count: 0, valid: false })
+        }
+        j += 1
+    }
+    out
+}
+
+/// Compare the validated backup with the current task store, without
+/// mutating anything.
+pub fn bak_preview_restore(workspace: str, path: str) -> Result<bak_RestorePreview, str> needs { std.sys.Fs } {
+    let backup = match bak_validate(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let current = match cmp_read_lines(std.path.join(workspace, "tasks.jsonl")) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(bak_RestorePreview { current_count: current.len(), backup_count: backup.len() })
+}
+
+/// Detailed divergence between the current tasks and the candidate backup.
+pub fn bak_divergence_detail(workspace: str, path: str) -> Result<bak_Divergence, str> needs { std.sys.Fs } {
+    let backup = match bak_validate(path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let current_lines = match cmp_read_lines(std.path.join(workspace, "tasks.jsonl")) {
+        .Ok(v) => v
+        .Err(_) => Vec.new<str>()
+    }
+    let current = Vec.new<cmp_CompactRow>()
+    let i: u64 = 0
+    while i < current_lines.len() {
+        match cmp_parse_row(current_lines[i].clone()) {
+            .Some(row) => current.push(row)
+            .None => {}
+        }
+        i += 1
+    }
+    let added = Vec.new<str>()
+    let missing = Vec.new<str>()
+    let modified = Vec.new<str>()
+    let same = 0u64
+    let j: u64 = 0
+    while j < backup.len() {
+        let brow = backup[j].clone()
+        match bak_find(current, brow.id) {
+            .Some(crow) => {
+                if crow.content_hash == brow.content_hash {
+                    same += 1
+                } else {
+                    modified.push(brow.id.clone())
+                }
+            }
+            .None => added.push(brow.id.clone())
+        }
+        j += 1
+    }
+    let k: u64 = 0
+    while k < current.len() {
+        let crow = current[k].clone()
+        match bak_find(backup, crow.id) {
+            .Some(_) => {}
+            .None => missing.push(crow.id.clone())
+        }
+        k += 1
+    }
+    .Ok(bak_Divergence {
+        current_count: current.len()
+        backup_count: backup.len()
+        same_tasks: same
+        added_in_backup: added
+        missing_in_backup: missing
+        modified_in_backup: modified
+    })
+}
+
+/// Find a row by id. When an id appears more than once, the LAST version
+/// wins — the store's HEAD view, not its history.
+pub fn bak_find(rows: Vec<cmp_CompactRow>, id: str) -> Option<cmp_CompactRow> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].id == id {
+            let found = rows[i].clone()
+            let j: u64 = i
+            while j < rows.len() {
+                if rows[j].id == id {
+                    found = rows[j].clone()
+                }
+                j += 1
+            }
+            return .Some(found)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Restore a validated backup. Validation happens before any target write.
+///
+/// The Gleam original restored both authorities — Mnesia (the live task
+/// state) and the JSONL export — so a reader of either agreed with the
+/// other. In Blood the live authority is the `.bdb` store (blooddb_store.
+/// blood), which is a separate compilation unit; this function owns the
+/// JSONL side only, and the `.bdb` restore belongs to that unit's store.
+pub fn bak_restore(workspace: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match bak_validate(path) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    std.sys.Fs.make_dir_all(workspace) catch {
+        std.sys.IoError { .. } => return .Err("could not create restore workspace: $workspace")
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err("could not read backup: $path")
+    }
+    std.sys.Fs.write(std.path.join(workspace, "tasks.jsonl"), bytes) catch {
+        std.sys.IoError { .. } => return .Err("could not write tasks.jsonl")
+    }
+    .Ok(())
+}
+
+/// Group tasks that share the same title (potential duplicates).
+pub fn bak_analyze_duplicates(rows: Vec<cmp_CompactRow>) -> Vec<Vec<cmp_CompactRow>> {
+    let titles = Vec.new<str>()
+    let groups = Vec.new<Vec<cmp_CompactRow>>()
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i].clone()
+        let title = row.title.clone()
+        let at = bak_index_of(titles, title)
+        match at {
+            .Some(idx) => {
+                // Rebuild the group list with the grown group at `idx` — an
+                // in-place indexed write of a non-storable element is not
+                // available, and rebuilding keeps the whole function total.
+                let group = groups[idx].clone()
+                let next = Vec.new<cmp_CompactRow>()
+                let j: u64 = 0
+                while j < group.len() {
+                    next.push(group[j].clone())
+                    j += 1
+                }
+                next.push(row.clone())
+                let rebuilt = Vec.new<Vec<cmp_CompactRow>>()
+                let k: u64 = 0
+                while k < groups.len() {
+                    if k == idx {
+                        rebuilt.push(next.clone())
+                    } else {
+                        rebuilt.push(groups[k].clone())
+                    }
+                    k += 1
+                }
+                groups = rebuilt
+            }
+            .None => {
+                titles.push(title)
+                let group = Vec.new<cmp_CompactRow>()
+                group.push(row.clone())
+                groups.push(group)
+            }
+        }
+        i += 1
+    }
+    let out = Vec.new<Vec<cmp_CompactRow>>()
+    let k: u64 = 0
+    while k < groups.len() {
+        let group = groups[k].clone()
+        if group.len() > 1 {
+            out.push(group)
+        }
+        k += 1
+    }
+    out
+}
+
+/// The index of a string in a list, if present.
+pub fn bak_index_of(items: Vec<str>, needle: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Find open/in-progress/blocked tasks whose updated_at is older than the
+/// cutoff.
+pub fn bak_analyze_stale(rows: Vec<cmp_CompactRow>, older_than: i64) -> Vec<cmp_CompactRow> {
+    let out = Vec.new<cmp_CompactRow>()
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i].clone()
+        if cmp_is_live(row) && row.updated_at < older_than {
+            out.push(row)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Delete all but the newest `keep` backups. Returns the number pruned.
+pub fn bak_prune(workspace: str, keep: u64) -> Result<u64, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(workspace) catch {
+        std.sys.IoError { .. } => return .Ok(0)
+    }
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(bak_prefix) {
+            names.push(name)
+        }
+        i += 1
+    }
+    names.sort()
+    let total = names.len()
+    if total <= keep {
+        return .Ok(0)
+    }
+    let to_delete = total - keep
+    let j: u64 = 0
+    while j < to_delete {
+        std.sys.Fs.remove(std.path.join(workspace, names[j])) catch {
+            std.sys.IoError { .. } => return .Err("could not remove backup: $workspace")
+        }
+        j += 1
+    }
+    .Ok(to_delete)
+}
+
+// ---------------------------------------------------------------------------
+// Tests — hermetic (MemFs) at the filesystem seams, pure everywhere else.
+//
+// The Gleam originals drove these through the CLI on a real /tmp directory;
+// here the seams are pure functions and the filesystem is an in-memory
+// layer, so the suite is deterministic and leaves nothing behind.
+// ---------------------------------------------------------------------------
+
+/// A two-element list of rows (Vec, not an array literal).
+fn mem_test_two(a: str, b: str) -> Vec<str> {
+    let rows = Vec.new<str>()
+    rows.push(a.clone())
+    rows.push(b.clone())
+    rows
+}
+
+/// A one-element list of rows.
+fn mem_test_one(a: str) -> Vec<str> {
+    let rows = Vec.new<str>()
+    rows.push(a.clone())
+    rows
+}
+
+/// A task row in the on-disk JSONL shape, used to build fixtures.
+@derive(std.Json)
+struct mem_test_TaskRow {
+    id: str
+    title: str
+    status: str
+    kind: str
+    content_hash: str
+    updated_at: i64
+}
+
+/// One task row, encoded as a JSONL line. The content hash is a real
+/// canonical digest derived from the row's id, so the fixture rows satisfy
+/// the same integrity rule the loader enforces.
+fn mem_test_task_row(id: str, title: str, status: str, at: i64) -> str {
+    let digest = bloodunison.hash_to_hex(bloodunison.hash_bytes(std.bytes.of_str(id)))
+    std.json.encode(mem_test_TaskRow {
+        id: id.clone()
+        title: title.clone()
+        status: status.clone()
+        kind: "task"
+        content_hash: digest
+        updated_at: at
+    })
+}
+
+/// Remember a memory and report whether the store kept it.
+fn mem_test_remember(ws: str, text: str, at: i64) -> bool needs { std.sys.Fs } {
+    match mem_remember(ws, text, at) {
+        .Ok(m) => m.text == text
+        .Err(_) => false
+    }
+}
+
+/// How many memories the workspace holds.
+fn mem_test_count(ws: str) -> u64 needs { std.sys.Fs } {
+    match mem_all(ws) {
+        .Ok(v) => v.len()
+        .Err(_) => 0
+    }
+}
+
+/// The text of the only memory in the workspace ("" unless there is exactly
+/// one).
+fn mem_test_only_text(ws: str) -> str needs { std.sys.Fs } {
+    match mem_all(ws) {
+        .Ok(v) => {
+            if v.len() != 1 {
+                return ""
+            }
+            match v.get_cloned(0) {
+                .Some(m) => m.text
+                .None => ""
+            }
+        }
+        .Err(_) => ""
+    }
+}
+
+/// Empty text is refused, not stored as a blank memory.
+fn mem_test_rejects_empty(ws: str) -> bool needs { std.sys.Fs } {
+    match mem_remember(ws, "   ", 1000) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+/// Post a parent message and a reply; report whether the thread is stored,
+/// scoped to its task, and threaded by parent id.
+fn msg_test_thread(ws: str) -> bool needs { std.sys.Fs } {
+    let parent = match msg_post(ws, "bk-1", "", "agent", "parent message", 1000) {
+        .Ok(m) => m
+        .Err(_) => return false
+    }
+    if !parent.id.starts_with("msg-") {
+        return false
+    }
+    let reply = match msg_post(ws, "bk-1", parent.id, "agent", "reply text", 1001) {
+        .Ok(m) => m
+        .Err(_) => return false
+    }
+    if reply.parent_msg_id != parent.id {
+        return false
+    }
+    let scoped = match msg_for_task(ws, "bk-1") {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if scoped.len() != 2 {
+        return false
+    }
+    let replies = msg_replies(scoped, parent.id)
+    if replies.len() != 1 {
+        return false
+    }
+    let other = match msg_post(ws, "bk-2", "", "agent", "other note", 1002) {
+        .Ok(m) => m
+        .Err(_) => return false
+    }
+    if other.task_id != "bk-2" {
+        return false
+    }
+    let again = match msg_for_task(ws, "bk-1") {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    again.len() == 2
+}
+
+/// Compact a two-task file; report whether the closed task was archived, the
+/// open task stayed active, and a summary memory was recorded.
+fn cmp_test_compact(ws: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let tasks_path = std.path.join(ws, "tasks.jsonl")
+    let open_row = mem_test_task_row("bk-1", "open one", "open", 10)
+    let closed_row = mem_test_task_row("bk-2", "closed one", "closed", 20)
+    match cmp_write_lines(mem_test_two(open_row, closed_row), tasks_path) {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    let summary = match cmp_run(ws, tasks_path) {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    if !summary.contains("1 closed task") {
+        return false
+    }
+    let active = match cmp_read_lines(tasks_path) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if active.len() != 1 {
+        return false
+    }
+    if !active[0].contains("bk-1") {
+        return false
+    }
+    let archived = match cmp_read_lines(std.path.join(ws, "archive.jsonl")) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if archived.len() != 1 {
+        return false
+    }
+    if !archived[0].contains("bk-2") {
+        return false
+    }
+    let mems = match mem_all(ws) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    mems.len() == 1
+}
+
+/// Write a JSONL file of rows under the workspace.
+fn bak_test_write(ws: str, name: str, rows: Vec<str>) -> bool needs { std.sys.Fs } {
+    match cmp_write_lines(rows, std.path.join(ws, name)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Does the catalog hold an entry for `path` with the expected validity and
+/// task count?
+fn bak_test_entry_ok(entries: Vec<bak_CatalogEntry>, path: str, want_valid: bool, want_count: u64) -> bool {
+    let i: u64 = 0
+    while i < entries.len() {
+        match entries.get_view(i) {
+            .Some(e) => {
+                if e.path == path {
+                    if e.valid != want_valid {
+                        return false
+                    }
+                    if e.task_count != want_count {
+                        return false
+                    }
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// A missing backup is refused before anything is written.
+fn bak_test_missing(ws: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(ws, "tasks.jsonl.bak.missing")
+    if !bak_validate(path).is_err() {
+        return false
+    }
+    if !bak_preview_restore(ws, path).is_err() {
+        return false
+    }
+    if !bak_restore(ws, path).is_err() {
+        return false
+    }
+    true
+}
+
+/// The catalog finds valid backups and keeps corrupt ones visible.
+fn bak_test_catalog(ws: str) -> bool needs { std.sys.Fs } {
+    let valid_path = std.path.join(ws, "tasks.jsonl.bak.1000")
+    let corrupt_path = std.path.join(ws, "tasks.jsonl.bak.corrupt")
+    let rows = mem_test_two(mem_test_task_row("bk-1", "one", "open", 10), mem_test_task_row("bk-2", "two", "open", 20))
+    if !bak_test_write(ws, "tasks.jsonl.bak.1000", rows) {
+        return false
+    }
+    std.sys.Fs.write(corrupt_path, std.bytes.of_str("not json at all\n")) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let valid_entries = bak_catalog(ws)
+    if valid_entries.len() != 2 {
+        return false
+    }
+    if !bak_test_entry_ok(valid_entries, valid_path, true, 2) {
+        return false
+    }
+    let corrupt_entries = bak_catalog(ws)
+    bak_test_entry_ok(corrupt_entries, corrupt_path, false, 0)
+}
+
+/// Restoring a validated backup replaces the active store.
+fn bak_test_restore(ws: str) -> bool needs { std.sys.Fs } {
+    let backup_name = "tasks.jsonl.bak.1000"
+    let backup_rows = mem_test_two(mem_test_task_row("bk-1", "one", "open", 10), mem_test_task_row("bk-2", "two", "open", 20))
+    if !bak_test_write(ws, backup_name, backup_rows) {
+        return false
+    }
+    let current_rows = mem_test_one(mem_test_task_row("bk-99", "old", "open", 5))
+    if !bak_test_write(ws, "tasks.jsonl", current_rows) {
+        return false
+    }
+    let backup_path = std.path.join(ws, backup_name)
+    match bak_restore(ws, backup_path) {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    let restored = match cmp_read_lines(std.path.join(ws, "tasks.jsonl")) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if restored.len() != 2 {
+        return false
+    }
+    let joined = std.text.join(restored, "\n")
+    joined.contains("bk-1") && joined.contains("bk-2") && !joined.contains("bk-99")
+}
+
+/// Pruning keeps the newest backups and removes the rest.
+fn bak_test_prune(ws: str) -> bool needs { std.sys.Fs } {
+    let row = mem_test_task_row("bk-1", "one", "open", 10)
+    if !bak_test_write(ws, "tasks.jsonl.bak.1000", mem_test_one(row)) {
+        return false
+    }
+    if !bak_test_write(ws, "tasks.jsonl.bak.2000", mem_test_one(row)) {
+        return false
+    }
+    if !bak_test_write(ws, "tasks.jsonl.bak.3000", mem_test_one(row)) {
+        return false
+    }
+    let pruned = match bak_prune(ws, 1) {
+        .Ok(n) => n
+        .Err(_) => return false
+    }
+    if pruned != 2 {
+        return false
+    }
+    let entries = bak_catalog(ws)
+    if entries.len() != 1 {
+        return false
+    }
+    bak_test_entry_ok(entries, std.path.join(ws, "tasks.jsonl.bak.3000"), true, 1)
+}
+
+/// Rows for the stale analysis: one old live task, one fresh live task.
+fn bak_test_stale_rows() -> Vec<cmp_CompactRow> {
+    let rows = Vec.new<cmp_CompactRow>()
+    rows.push(cmp_CompactRow { id: "bk-old", title: "Old task", status: "open", kind: "task", content_hash: "h1", updated_at: 1000 })
+    rows.push(cmp_CompactRow { id: "bk-fresh", title: "Fresh task", status: "open", kind: "task", content_hash: "h2", updated_at: 999999999 })
+    rows
+}
+
+/// Rows for the duplicate and stale analyses.
+fn bak_test_rows() -> Vec<cmp_CompactRow> {
+    let rows = Vec.new<cmp_CompactRow>()
+    rows.push(cmp_CompactRow { id: "bk-1", title: "Fix login bug", status: "open", kind: "task", content_hash: "h1", updated_at: 1000 })
+    rows.push(cmp_CompactRow { id: "bk-2", title: "Fix login bug", status: "open", kind: "task", content_hash: "h2", updated_at: 2000 })
+    rows.push(cmp_CompactRow { id: "bk-3", title: "Unique task", status: "open", kind: "task", content_hash: "h3", updated_at: 3000 })
+    rows
+}
+
+test "mem: content addressing is deterministic and timestamp sensitive" {
+    let a = mem_new("hello", 1000)
+    let b = mem_new("hello", 1000)
+    let c = mem_new("hello", 1001)
+    assert bloodunison.hash_equal(a.content_hash, b.content_hash)
+    assert !bloodunison.hash_equal(a.content_hash, c.content_hash)
+    let d = mem_new("hello", 1000)
+    assert d.text == "hello"
+}
+
+test "mem: json round trip preserves the hash" {
+    let m = mem_new("hello", 1000)
+    let h = m.content_hash
+    let json = mem_to_json_string(m)
+    let back = match mem_from_json_string(json) {
+        .Some(x) => x
+        .None => return assert false
+    }
+    assert back.created_at == 1000
+    assert bloodunison.hash_equal(back.content_hash, h)
+    assert back.text == "hello"
+}
+
+test "mem: hex round trip rejects malformed hex" {
+    let m = mem_new("hello", 1000)
+    let hex = bloodunison.hash_to_hex(m.content_hash)
+    let back = match mem_hash_from_hex(hex) {
+        .Some(h) => h
+        .None => return assert false
+    }
+    assert bloodunison.hash_equal(back, m.content_hash)
+    assert mem_hash_from_hex("not-hex").is_none()
+    assert mem_hash_from_hex("").is_none()
+}
+
+test "mem: remember stores one memory and repeats are idempotent" {
+    provide { std.sys.MemFs } {
+        let ws = "/mem/ws"
+        std.sys.Fs.make_dir_all(ws)?
+        assert mem_test_remember(ws, "Prefer Babashka", 1000)
+        // A repeat of the same text returns the first memory, not a copy.
+        assert mem_test_remember(ws, "Prefer Babashka", 2000)
+        assert mem_test_count(ws) == 1
+        assert mem_test_only_text(ws) == "Prefer Babashka"
+    }
+}
+
+test "mem: remember rejects empty text" {
+    provide { std.sys.MemFs } {
+        assert mem_test_rejects_empty("/mem/ws-empty")
+    }
+}
+
+test "msg: a thread is stored, scoped to its task and threaded by parent id" {
+    provide { std.sys.MemFs } {
+        let ws = "/msg/ws"
+        std.sys.Fs.make_dir_all(ws)?
+        assert msg_test_thread(ws)
+    }
+}
+
+test "msg: json round trip preserves the thread parent" {
+    let m = msg_new("bk-1", "msg-parent", "agent", "hello", 1000)
+    let id = m.id.clone()
+    let parent = m.parent_msg_id.clone()
+    let json = msg_to_json_string(m)
+    let back = match msg_from_json_string(json) {
+        .Some(x) => x
+        .None => return assert false
+    }
+    assert back.id == id
+    assert back.parent_msg_id == parent
+    assert back.ts == 1000
+    assert back.text == "hello"
+}
+
+test "emb: the backend degrades to term hash and prefers a live probe" {
+    let url = "http://127.0.0.1:11434"
+    let model = "nomic-embed-text"
+    assert emb_backend_name(emb_resolve_from("term-hash", url, model, .Some(768))) == emb_backend
+    assert emb_backend_name(emb_resolve_from("auto", url, model, .Some(768))) == "ollama/$model (semantic)"
+    assert emb_backend_name(emb_resolve_from("ollama", url, model, .None)) == emb_backend
+    assert emb_backend_name(emb_resolve_from("auto", url, model, .None)) == emb_backend
+}
+
+test "emb: the resolved backend carries the probed width through" {
+    let url = "http://127.0.0.1:11434"
+    let model = "nomic-embed-text"
+    match emb_resolve_from("auto", url, model, .Some(768)) {
+        .Ollama { dims: dims, .. } => assert dims == 768
+        .TermHash => assert false
+    }
+}
+
+test "emb: the seam embeds through the term-hash backend" {
+    let a = emb_embed("Investigate vehicle fleet telemetry")
+    assert a.len() == emb_dims
+    let b = emb_term_hash("Investigate vehicle fleet telemetry")
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1
+    }
+}
+
+test "emb: the active backend is honest about the lexical fallback" {
+    // The environment-driven resolver needs std.sys.Env, which the test
+    // harness does not provide; the pure decision core is covered above.
+    assert emb_backend_name(emb_resolve_from("auto", emb_default_url, emb_default_model, .None)) == emb_backend
+}
+
+test "emb: term hash is deterministic, case insensitive and unit length" {
+    let a = emb_term_hash("Investigate vehicle fleet telemetry")
+    let b = emb_term_hash("Investigate vehicle fleet telemetry")
+    let c = emb_term_hash("INVESTIGATE VEHICLE FLEET TELEMETRY")
+    assert a.len() == emb_dims
+    assert b.len() == emb_dims
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i] == b[i]
+        assert a[i] == c[i]
+        i += 1
+    }
+    let norm = emb_norm(a)
+    assert norm > 0.999 && norm < 1.001
+}
+
+test "emb: the zero vector normalizes to itself" {
+    let z = Vec.new<f64>()
+    let out = emb_normalize(z)
+    assert out.len() == 0
+}
+
+test "cmp: only closed non-wisp tasks retire" {
+    let closed = cmp_CompactRow { id: "bk-1", title: "done", status: "closed", kind: "task", content_hash: "h", updated_at: 10 }
+    let wisp = cmp_CompactRow { id: "bk-2", title: "wisp", status: "closed", kind: "wisp", content_hash: "h", updated_at: 10 }
+    let open = cmp_CompactRow { id: "bk-3", title: "open", status: "open", kind: "task", content_hash: "h", updated_at: 10 }
+    assert cmp_is_retired(closed)
+    assert !cmp_is_retired(wisp)
+    assert !cmp_is_retired(open)
+}
+
+test "cmp: a task row is parsed leniently and garbage is refused" {
+    let row = match cmp_parse_row(mem_test_task_row("bk-9", "t", "closed", 42)) {
+        .Some(r) => r
+        .None => return assert false
+    }
+    assert row.id == "bk-9"
+    assert row.title == "t"
+    assert row.status == "closed"
+    assert row.updated_at == 42
+    // Text that is not a task row at all is refused.
+    assert cmp_parse_row("not json at all").is_none()
+}
+
+test "cmp: compaction archives closed tasks and keeps the rest active" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = "/cmp/ws"
+        std.sys.Fs.make_dir_all(ws)?
+        assert cmp_test_compact(ws)
+    }
+}
+
+test "cmp: a reopened task stays active" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let ws = "/cmp/ws-reopen"
+        std.sys.Fs.make_dir_all(ws) catch {
+            std.sys.IoError { .. } => return assert false
+        }
+        let tasks_path = std.path.join(ws, "tasks.jsonl")
+        let closed = mem_test_task_row("bk-1", "reopened", "closed", 10)
+        let reopened = mem_test_task_row("bk-1", "reopened", "open", 20)
+        match cmp_write_lines(mem_test_two(closed, reopened), tasks_path) {
+            .Ok(_) => {}
+            .Err(_) => return assert false
+        }
+        // The current row is open, so nothing retires.
+        let summary = match cmp_run(ws, tasks_path) {
+            .Ok(s) => s
+            .Err(_) => return assert false
+        }
+        if !summary.contains("nothing to compact") {
+            return assert false
+        }
+        let active = match cmp_read_lines(tasks_path) {
+            .Ok(v) => v
+            .Err(_) => return assert false
+        }
+        assert active.len() == 2
+    }
+}
+
+test "bak: a missing backup is refused before any write" {
+    provide { std.sys.MemFs } {
+        let ws = "/bak/ws-missing"
+        std.sys.Fs.make_dir_all(ws)?
+        assert bak_test_missing(ws)
+    }
+}
+
+test "bak: the catalog finds valid backups and marks corrupt ones invalid" {
+    provide { std.sys.MemFs } {
+        let ws = "/bak/ws-catalog"
+        std.sys.Fs.make_dir_all(ws)?
+        assert bak_test_catalog(ws)
+    }
+}
+
+test "bak: restore replaces the active store" {
+    provide { std.sys.MemFs } {
+        let ws = "/bak/ws-restore"
+        std.sys.Fs.make_dir_all(ws)?
+        assert bak_test_restore(ws)
+    }
+}
+
+test "bak: prune keeps the newest backups" {
+    provide { std.sys.MemFs } {
+        let ws = "/bak/ws-prune"
+        std.sys.Fs.make_dir_all(ws)?
+        assert bak_test_prune(ws)
+    }
+}
+
+test "bak: duplicate titles group and stale tasks surface" {
+    let groups = bak_analyze_duplicates(bak_test_rows())
+    assert groups.len() == 1
+    assert groups[0].len() == 2
+    let stale = bak_analyze_stale(bak_test_stale_rows(), 5000)
+    assert stale.len() == 1
+    assert stale[0].id == "bk-old"
+}

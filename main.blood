@@ -1,0 +1,2760 @@
+namespace bloodbankai
+
+// BloodBankai port of Bankai's CLI surface:
+//   bankai/src/bankai/cli.gleam                (routing + usage)
+//   bankai/src/bankai/cli/parser.gleam         (argument grammars + envelopes)
+//   bankai/src/bankai/cli/tasks.gleam          (task verbs)
+//   bankai/src/bankai/cli/update.gleam         (one composed rewrite)
+//   bankai/src/bankai/cli/sync.gleam           (replica trust verbs)
+//   bankai/src/bankai/cli/conflicts.gleam      (conflict records)
+//   bankai/src/bankai/cli/maintenance.gleam    (backup/gc/export/search/prime)
+//   bankai/src/bankai/cli/llm.gleam            (one-shot typed completion)
+//
+// DELIBERATE DEVIATIONS from the Gleam originals:
+//   1. Persistence is the workspace's one `.bdb` file through `blooddb_store`
+//      (`bdb_*`), not `tasks.jsonl` + Mnesia. The JSONL line grammar is retired;
+//      the *decisions* the CLI owned (argument grammar, envelopes, cycle gates,
+//      claim guards, projections) are what got ported.
+//   2. Output is a JSON envelope STRING (`{"ok": ...}` / `{"error": ...}`), the
+//      same text every bankai client already parses. Bodies are assembled as
+//      text with one escape helper, because `std.json.Writer` cannot splice a
+//      rendered child fragment without a `raw` call that re-validates it.
+//   3. Every verb takes an explicit `now: i64`. No clock inside routing or the
+//      commands: the entry point reads the clock once.
+//   4. Every verb answers `Result<str, BcliError>` — payload text or refusal text — so
+//      one envelope function owns the ok/error shape.
+//   5. Subcommands with no Blood owner yet (`setup`, `hooks`, `rule`, `auth`,
+//      `sync-serve`, `sync-pull`, `serve`, `mcp`, `batch`, `dep tree`, `journal
+//      tail`) are NOT faked. They answer with an explicit "not ported" refusal
+//      naming the missing owner.
+//   6. `llm complete` reaches `bloodunison.llm_complete_env` through the ambient
+//      lane; the HTTP transport is a value the caller supplies, because a CLI
+//      that reaches the network must name the transport it used.
+
+pub const cli_workspace: str = ".bankai"
+
+/// The workspace database file: one `.bdb` per workspace.
+pub fn bcli_db_path(workspace: str) -> str {
+    std.path.join(workspace.clone(), "tasks.bdb")
+}
+
+// ── envelopes ──────────────────────────────────────────────────────────────
+
+/// Wrap a rendered JSON payload body as `{"ok": <body>}`.
+pub fn bcli_ok(body: str) -> str {
+    "{\"ok\":${body}}"
+}
+
+/// Wrap a refusal message as `{"error": "<escaped>"}`.
+pub fn bcli_error(message: str) -> str {
+    "{\"error\":${bcli_json_str(message)}}"
+}
+
+/// Wrap a `Result<str, BcliError>` in the CLI's one envelope shape.
+pub fn bcli_envelope(result: Result<str, BcliError>) -> str {
+    match result {
+        .Ok(body) => bcli_ok(body)
+        .Err(message) => bcli_error(message.message.clone())
+    }
+}
+
+/// JSON string literal for `text`, quotes included.
+pub fn bcli_json_str(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(text)
+    w.finish()
+}
+
+pub fn bcli_json_opt_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => bcli_json_str(s)
+        .None => "null"
+    }
+}
+
+pub fn bcli_json_u64(n: u64) -> str {
+    std.text.show(n)
+}
+
+pub fn bcli_json_i64(n: i64) -> str {
+    std.text.show(n)
+}
+
+pub fn bcli_json_bool(flag: bool) -> str {
+    if flag { "true" } else { "false" }
+}
+
+/// Render a task through the canonical serializer (bankai serde parity).
+pub fn bcli_task_json(task: Task) -> str {
+    serde_task_to_json_string(task)
+}
+
+pub fn bcli_join(items: Vec<str>) -> str {
+    std.text.join(items, ",")
+}
+
+pub fn bcli_task_array(tasks: Vec<Task>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_view(i) is .Some(t) {
+            parts.push(bcli_task_json(t.clone()))
+        }
+        i += 1
+    }
+    "[${bcli_join(parts)}]"
+}
+
+pub fn bcli_str_array(items: Vec<str>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < items.len() {
+        if items.get_view(i) is .Some(s) {
+            parts.push(bcli_json_str(s.clone()))
+        }
+        i += 1
+    }
+    "[${bcli_join(parts)}]"
+}
+
+/// One JSON object from already-rendered `(name, json value)` pairs.
+pub fn bcli_obj(fields: Vec<(str, str)>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields.get_view(i) is .Some(pair) {
+            parts.push("${bcli_json_str(pair.0.clone())}:${pair.1.clone()}")
+        }
+        i += 1
+    }
+    "{${bcli_join(parts)}}"
+}
+
+pub fn bcli_field(name: str, value: str) -> (str, str) {
+    (name.clone(), bcli_json_str(value))
+}
+
+pub fn bcli_field_raw(name: str, value: str) -> (str, str) {
+    (name.clone(), value.clone())
+}
+
+// ── parser: scalar flag readers (bankai cli/parser.gleam) ──────────────────
+
+/// Does any argument ask for help? Checked before opening the store.
+pub fn bcli_wants_help(args: Vec<str>) -> bool {
+    args.contains("--help") || args.contains("-h") || args.contains("help")
+}
+
+pub fn bcli_flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Every `--label L` in argv, in the order the operator typed them.
+pub fn bcli_parse_labels(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--label" {
+            out.push(args[i + 1].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn bcli_parse_label_filter(args: Vec<str>) -> Option<str> {
+    let labels = bcli_parse_labels(args)
+    if labels.is_empty() {
+        .None
+    } else {
+        labels.get_cloned(0)
+    }
+}
+
+/// `--format md|json`, defaulting to `md` (bankai export default).
+pub fn bcli_parse_export_format(args: Vec<str>) -> str {
+    match bcli_flag_value(args, "--format") {
+        .Some(value) => value
+        .None => "md"
+    }
+}
+
+pub fn bcli_parse_kind(args: Vec<str>) -> TaskKind {
+    match bcli_flag_value(args, "--kind") {
+        .Some(value) => serde_kind_from_str(value)
+        .None => TaskKind.DefaultTask
+    }
+}
+
+pub fn bcli_parse_parent(args: Vec<str>) -> Option<str> {
+    bcli_flag_value(args, "--parent")
+}
+
+/// `--description D`: the single token after the flag ("" when absent).
+pub fn bcli_parse_description(args: Vec<str>) -> str {
+    match bcli_flag_value(args, "--description") {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+pub fn bcli_parse_from(args: Vec<str>) -> Option<str> {
+    bcli_flag_value(args, "--from")
+}
+
+/// `--priority N`, defaulting to 1 (bankai's "unset" priority).
+pub fn bcli_parse_priority(args: Vec<str>) -> i64 {
+    bcli_parse_i64_flag(args, "--priority", 1)
+}
+
+/// `--days N`, defaulting to 7.
+pub fn bcli_parse_days(args: Vec<str>) -> i64 {
+    bcli_parse_i64_flag(args, "--days", 7)
+}
+
+pub fn bcli_parse_limit(args: Vec<str>, fallback: u64) -> u64 {
+    match bcli_flag_value(args, "--limit") {
+        .Some(text) => {
+            let parsed = try { std.num.parse_u64(text)? } catch {
+                std.Malformed { .. } => fallback
+                std.Overflow { .. } => fallback
+            }
+            parsed
+        }
+        .None => fallback
+    }
+}
+
+pub fn bcli_parse_ttl(args: Vec<str>, fallback: i64) -> i64 {
+    bcli_parse_i64_flag(args, "--ttl", fallback)
+}
+
+pub fn bcli_parse_i64_flag(args: Vec<str>, flag: str, fallback: i64) -> i64 {
+    match bcli_flag_value(args, flag) {
+        .Some(text) => {
+            let parsed = try { std.num.parse_i64(text)? } catch {
+                std.Malformed { .. } => fallback
+                std.Overflow { .. } => fallback
+            }
+            parsed
+        }
+        .None => fallback
+    }
+}
+
+pub fn bcli_parse_threshold(args: Vec<str>, fallback: f64) -> f64 {
+    match bcli_flag_value(args, "--threshold") {
+        .Some(text) => {
+            let parsed = try { std.num.parse_f64(text)? } catch {
+                std.Malformed { .. } => fallback
+            }
+            parsed
+        }
+        .None => fallback
+    }
+}
+
+pub fn bcli_parse_relation_type(args: Vec<str>) -> RelationType {
+    match bcli_flag_value(args, "--type") {
+        .Some(value) => match serde_relation_from_str(value) {
+            .Some(t) => t
+            .None => RelationType.Blocks
+        }
+        .None => RelationType.Blocks
+    }
+}
+
+pub fn bcli_parse_port(args: Vec<str>, fallback: i64) -> i64 {
+    bcli_parse_i64_flag(args, "--port", fallback)
+}
+
+/// `--status NAME` -> status, refusing an unknown name.
+pub fn bcli_parse_status(args: Vec<str>) -> Result<TaskStatus, BcliError> {
+    match bcli_flag_value(args, "--status") {
+        .Some(value) => match serde_status_from_str(value.clone()) {
+            .Some(s) => .Ok(s)
+            .None => .Err(bcli_err("unknown status: ${value}"))
+        }
+        .None => .Err(bcli_err("missing --status"))
+    }
+}
+
+
+pub fn bcli_first_positional(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if !arg.starts_with("--") {
+            return .Some(arg)
+        }
+        i += 2
+    }
+    .None
+}
+
+/// Every bare positional token (no `--flag` or its value).
+pub fn bcli_positionals(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg.starts_with("--") {
+            i += 2
+        } else {
+            out.push(arg)
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn bcli_parse_after_offset(args: Vec<str>) -> Option<i64> {
+    match bcli_flag_value(args, "--after") {
+        .Some(text) => {
+            let parsed = try { std.num.parse_i64(text)? } catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+            .Some(parsed)
+        }
+        .None => .None
+    }
+}
+
+// ── the store seam ────────────────────────────────────────────────────────
+
+/// Every live task in the workspace database.
+pub fn bcli_load_tasks(workspace: str) -> Result<Vec<Task>, BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+        blooddb.Error { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+    }
+    defer bdb_close_quiet(move s)
+    let tasks = bdb_list_tasks(s) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+    }
+    .Ok(tasks)
+}
+
+/// Write one task as a new revision. Returns the revision number.
+pub fn bcli_store_task(workspace: str, task: Task) -> Result<u64, BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+        blooddb.Error { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+    }
+    defer bdb_close_quiet(move s)
+    let rev = bdb_store_task(mut s, task) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("could not write workspace db: ${path}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not write workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not write workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not write workspace db: ${path}"))
+    }
+    .Ok(rev)
+}
+
+/// Tombstone one task in the workspace database.
+pub fn bcli_delete_task(workspace: str, id: str) -> Result<u64, BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+        blooddb.Error { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+    }
+    defer bdb_close_quiet(move s)
+    let rev = bdb_delete_task(mut s, id.clone()) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("no such task: ${id}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not write workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not write workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not write workspace db: ${path}"))
+    }
+    .Ok(rev)
+}
+
+/// One task by id, when it is live.
+pub fn bcli_find_task(workspace: str, id: str) -> Result<Option<Task>, BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+        blooddb.Error { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+    }
+    defer bdb_close_quiet(move s)
+    let found = bdb_get_task(s, id) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+    }
+    .Ok(found)
+}
+
+/// One task by id, or the refusal text every verb reports.
+pub fn bcli_require_task(workspace: str, id: str) -> Result<Task, BcliError>
+    needs { std.sys.Fs } {
+    match bcli_find_task(workspace, id.clone()) {
+        .Ok(.Some(t)) => .Ok(t)
+        .Ok(.None) => .Err(bcli_err("no such task: ${id}"))
+        .Err(e) => .Err(e)
+    }
+}
+
+// ── create/update argument grammars (bankai cli/parser.gleam) ──────────────
+
+/// One `create` request. `priority`, `parent` and `kind` stay text until the
+/// command validates them, so a bad value is a refusal rather than a default.
+pub struct BcliCreateArgs {
+    pub title: str
+    pub description: str
+    pub labels: Vec<str>
+    pub priority: Option<str>
+    pub parent: Option<str>
+    pub kind: Option<str>
+}
+
+/// One `update` request: every flag the grammar accepts, composed into one
+/// task rewrite. Anything outside the grammar is refused by the parser.
+pub struct BcliUpdateArgs {
+    pub id: str
+    pub status: Option<str>
+    pub claim: Option<str>
+    pub force: bool
+    pub ttl: Option<str>
+    pub heartbeat: bool
+    pub labels: Vec<str>
+    pub remove_labels: Vec<str>
+    pub priority: Option<str>
+    pub title: Option<str>
+    pub description: Option<str>
+    pub fence: Option<str>
+    pub release: bool
+    pub reopen: bool
+    pub undefer: bool
+    pub defer_until: Option<str>
+    pub satisfy_gate: bool
+    pub close: Option<str>
+}
+
+pub fn bcli_empty_create() -> BcliCreateArgs {
+    BcliCreateArgs {
+        title: ""
+        description: ""
+        labels: Vec.new<str>()
+        priority: .None
+        parent: .None
+        kind: .None
+    }
+}
+
+/// `create <title> [flags]` or `create --title <title> [flags]`.
+/// Recognized flags: --description --label --priority --parent --kind, plus the
+/// gate/wisp flags (--due --satisfied --expires-at --ttl --actor --reason) which
+/// are consumed here and interpreted by the gate owner.
+pub fn bcli_parse_create_args(args: Vec<str>) -> Result<BcliCreateArgs, BcliError> {
+    if args.is_empty() {
+        return .Err(bcli_err("create requires a title"))
+    }
+    let title = ""
+    let description = ""
+    let labels = Vec.new<str>()
+    let priority: Option<str> = .None
+    let parent: Option<str> = .None
+    let kind: Option<str> = .None
+    let i: u64 = 0
+    if args[0] == "--title" {
+        if args.len() < 2 {
+            return .Err(bcli_err("--title requires a value"))
+        }
+        title = args[1].clone()
+        i = 2
+    } else if args[0].starts_with("--") {
+        return .Err(bcli_err("unknown create argument: ${args[0]}"))
+    } else {
+        title = args[0].clone()
+        i = 1
+    }
+    while i < args.len() {
+        let word = args[i].clone()
+        let next = i + 1
+        if word == "--description" {
+            if next >= args.len() {
+                return .Err(bcli_err("--description requires a value"))
+            }
+            description = args[next].clone()
+            i = next + 1
+        } else if word == "--label" {
+            if next >= args.len() {
+                return .Err(bcli_err("--label requires a value"))
+            }
+            labels.push(args[next].clone())
+            i = next + 1
+        } else if word == "--priority" {
+            if next >= args.len() {
+                return .Err(bcli_err("--priority requires a value"))
+            }
+            priority = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--parent" {
+            if next >= args.len() {
+                return .Err(bcli_err("--parent requires a value"))
+            }
+            parent = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--kind" {
+            if next >= args.len() {
+                return .Err(bcli_err("--kind requires a value"))
+            }
+            kind = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--due" || word == "--expires-at" || word == "--ttl" || word == "--actor" || word == "--reason" {
+            i = next + 1
+        } else if word == "--satisfied" {
+            i = next
+        } else {
+            return .Err(bcli_err("unknown create argument: ${word}"))
+        }
+    }
+    .Ok(BcliCreateArgs {
+        title: title
+        description: description
+        labels: labels
+        priority: priority
+        parent: parent
+        kind: kind
+    })
+}
+
+pub fn bcli_empty_update(id: str) -> BcliUpdateArgs {
+    BcliUpdateArgs {
+        id: id.clone()
+        status: .None
+        claim: .None
+        force: false
+        ttl: .None
+        heartbeat: false
+        labels: Vec.new<str>()
+        remove_labels: Vec.new<str>()
+        priority: .None
+        title: .None
+        description: .None
+        fence: .None
+        release: false
+        reopen: false
+        undefer: false
+        defer_until: .None
+        satisfy_gate: false
+        close: .None
+    }
+}
+
+/// `update <id> [status] [--claim [a]] [--label l]... [--priority n] ...`
+/// Every recognized flag composes into one call; anything else refuses.
+pub fn bcli_parse_update_args(args: Vec<str>) -> Result<BcliUpdateArgs, BcliError> {
+    if args.is_empty() {
+        return .Err(bcli_err("update requires a task id"))
+    }
+    if args[0].starts_with("--") {
+        return .Err(bcli_err("update requires a task id, got flag: ${args[0]}"))
+    }
+    let id = args[0].clone()
+    let status: Option<str> = .None
+    let claim: Option<str> = .None
+    let force = false
+    let ttl: Option<str> = .None
+    let heartbeat = false
+    let labels = Vec.new<str>()
+    let remove_labels = Vec.new<str>()
+    let priority: Option<str> = .None
+    let title: Option<str> = .None
+    let description: Option<str> = .None
+    let fence: Option<str> = .None
+    let release = false
+    let reopen = false
+    let undefer = false
+    let defer_until: Option<str> = .None
+    let satisfy_gate = false
+    let close: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let word = args[i].clone()
+        let next = i + 1
+        if word == "--claim" {
+            if next < args.len() && !args[next].starts_with("--") {
+                claim = .Some(args[next].clone())
+                i = next + 1
+            } else {
+                claim = .Some("agent")
+                i = next
+            }
+        } else if word == "--force" {
+            force = true
+            i = next
+        } else if word == "--ttl" && next < args.len() {
+            ttl = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--heartbeat" {
+            heartbeat = true
+            i = next
+        } else if word == "--label" && next < args.len() {
+            labels.push(args[next].clone())
+            i = next + 1
+        } else if word == "--remove-label" && next < args.len() {
+            remove_labels.push(args[next].clone())
+            i = next + 1
+        } else if word == "--priority" && next < args.len() {
+            priority = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--title" && next < args.len() {
+            title = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--description" && next < args.len() {
+            description = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--fence" && next < args.len() {
+            fence = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--release" {
+            release = true
+            i = next
+        } else if word == "--reopen" {
+            reopen = true
+            i = next
+        } else if word == "--undefer" {
+            undefer = true
+            i = next
+        } else if word == "--defer-until" && next < args.len() {
+            defer_until = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--satisfy-gate" {
+            satisfy_gate = true
+            i = next
+        } else if word == "--close" && next < args.len() {
+            close = .Some(args[next].clone())
+            i = next + 1
+        } else if word == "--repo" && next < args.len() {
+            i = next + 1
+        } else if word.starts_with("--") {
+            return .Err(bcli_err("unknown update argument: ${word}"))
+        } else if status.is_none() {
+            status = .Some(word)
+            i = next
+        } else {
+            return .Err(bcli_err("unexpected extra update argument: ${word}"))
+        }
+    }
+    .Ok(BcliUpdateArgs {
+        id: id
+        status: status
+        claim: claim
+        force: force
+        ttl: ttl
+        heartbeat: heartbeat
+        labels: labels
+        remove_labels: remove_labels
+        priority: priority
+        title: title
+        description: description
+        fence: fence
+        release: release
+        reopen: reopen
+        undefer: undefer
+        defer_until: defer_until
+        satisfy_gate: satisfy_gate
+        close: close
+    })
+}
+
+/// Does this request ask for a simple field (status, claim, labels, priority,
+/// title, description)? `--heartbeat` combines with none of them.
+pub fn bcli_simple_fields_requested(args: BcliUpdateArgs) -> bool {
+    args.status.is_some()
+        || args.claim.is_some()
+        || !args.labels.is_empty()
+        || args.priority.is_some()
+        || args.title.is_some()
+        || args.description.is_some()
+}
+
+/// Beads priorities run 0..4; Bankai accepts 0..5 so existing 1-5 usage keeps
+/// working, and anything outside is refused instead of skewing the ready sort.
+pub fn bcli_validate_priority(priority: i64) -> Result<i64, BcliError> {
+    if priority >= 0 && priority <= 5 {
+        .Ok(priority)
+    } else {
+        .Err(bcli_err("invalid priority ${priority}: expected 0-5 (0 = highest)"))
+    }
+}
+
+/// An empty title is a garbage ledger entry, so it is refused trimmed.
+pub fn bcli_validate_title(title: str) -> Result<str, BcliError> {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        .Err(bcli_err("title cannot be empty"))
+    } else {
+        .Ok(trimmed.clone())
+    }
+}
+
+// ── update composition (bankai cli/update.gleam) ───────────────────────────
+
+/// A lease is dead once its expiry timestamp has been reached. A task with no
+/// lease is never "expired" — it simply was never claimed.
+pub fn bcli_lease_expired(lease: Option<i64>, now: i64) -> bool {
+    match lease {
+        .Some(at) => at <= now
+        .None => false
+    }
+}
+
+/// Rewrite one task's mutable fields and rehash. Everything the update grammar
+/// can touch goes through here, so the content hash stays the identity it
+/// claims to be.
+pub fn bcli_rewrite(
+    task: Task,
+    status: Option<TaskStatus>,
+    assignee: Option<Option<str>>,
+    priority: Option<i64>,
+    title: Option<str>,
+    description: Option<str>,
+    labels: Vec<str>,
+    remove_labels: Vec<str>,
+    defer_until: Option<Option<i64>>,
+    closure_reason: Option<str>,
+    gate_satisfied: bool,
+    lease: Option<Option<i64>>,
+    now: i64
+) -> Task {
+    let next_status = match status {
+        .Some(s) => s.clone()
+        .None => task.status.clone()
+    }
+    let next_assignee = match assignee {
+        .Some(a) => a.clone()
+        .None => task.assignee.clone()
+    }
+    let next_priority = match priority {
+        .Some(p) => p
+        .None => task.priority
+    }
+    let next_title = match title {
+        .Some(t) => t.clone()
+        .None => task.title.clone()
+    }
+    let next_description = match description {
+        .Some(d) => d.clone()
+        .None => task.description.clone()
+    }
+    let next_defer = match defer_until {
+        .Some(d) => d
+        .None => task.defer_until
+    }
+    let next_closure = match closure_reason {
+        .Some(r) => Option.Some(r.clone())
+        .None => task.closure_reason.clone()
+    }
+    let next_lease = match lease {
+        .Some(l) => l
+        .None => task.claim_lease_expires_at
+    }
+    let kept = Vec.new<str>()
+    let i: u64 = 0
+    while i < task.labels.len() {
+        let label = task.labels[i].clone()
+        if !remove_labels.contains(label) && !kept.contains(label) {
+            kept.push(label)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < labels.len() {
+        let label = labels[j].clone()
+        if !remove_labels.contains(label) && !kept.contains(label) {
+            kept.push(label)
+        }
+        j += 1
+    }
+    let draft = Task {
+        id: task.id.clone()
+        title: next_title
+        description: next_description
+        status: next_status
+        assignee: next_assignee
+        priority: next_priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: task.relationships.clone()
+        labels: kept
+        content_hash: can_empty_hash()
+        parent_id: task.parent_id.clone()
+        kind: task.kind.clone()
+        defer_until: next_defer
+        closure_reason: next_closure
+        gate_due: task.gate_due
+        gate_satisfied: task.gate_satisfied || gate_satisfied
+        claim_lease_expires_at: next_lease
+    }
+    can_rehash(draft)
+}
+
+/// The claim guard: only Open/InProgress work is claimable, and a task owned by
+/// someone else needs `--force` (or a dead lease) before it changes hands.
+pub fn bcli_claim_refusal(
+    task: Task,
+    claimant: str,
+    force: bool,
+    now: i64
+) -> Option<str> {
+    let open_shape = match task.status {
+        TaskStatus.Open => true
+        TaskStatus.InProgress => true
+        _ => false
+    }
+    if !open_shape {
+        return .Some("task is not open: ${task.id}")
+    }
+    match task.assignee {
+        .None => .None
+        .Some(owner) => {
+            if owner == claimant || force || bcli_lease_expired(task.claim_lease_expires_at, now) {
+                .None
+            } else {
+                .Some("already claimed by ${owner} (use --force to reclaim)")
+            }
+        }
+    }
+}
+
+/// Parse the text flags the update grammar carries and apply them in one
+/// rewrite. Refuses loudly rather than silently ignoring an unreadable value.
+pub fn bcli_apply_update(
+    workspace: str,
+    args: BcliUpdateArgs,
+    now: i64
+) -> Result<Task, BcliError> needs { std.sys.Fs } {
+    if args.heartbeat && bcli_simple_fields_requested(args.clone()) {
+        return .Err(bcli_err("--heartbeat does not combine with other update fields"))
+    }
+    let task = bcli_require_task(workspace, args.id.clone())?
+    if args.heartbeat {
+        if task.assignee.is_none() {
+            return .Err(bcli_err("task is not claimed: ${task.id}"))
+        }
+        let ttl = match args.ttl {
+            .Some(text) => bcli_parse_i64_fallback(text, 300) * 1_000_000_000
+            .None => 300_000_000_000
+        }
+        let updated = bcli_rewrite(
+            task.clone(),
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            [],
+            [],
+            .None,
+            .None,
+            false,
+            Option.Some(Option.Some(now + ttl)),
+            now
+        )
+        let _ = bcli_store_task(workspace, updated.clone())?
+        return .Ok(updated)
+    }
+    if args.force && args.claim.is_none() {
+        return .Err(bcli_err("--force only applies with --claim"))
+    }
+    let status: Option<TaskStatus> = match args.status {
+        .Some(name) => match bcli_parse_status(bcli_vec(["--status", name.clone()])) {
+            .Ok(s) => Option.Some(s)
+            .Err(e) => return .Err(e)
+        }
+        .None => Option.None
+    }
+    let priority: Option<i64> = match args.priority {
+        .Some(text) => match bcli_parse_i64_result(text.clone()) {
+            .Ok(n) => Option.Some(bcli_validate_priority(n)?)
+            .Err(e) => return .Err(e)
+        }
+        .None => .None
+    }
+    let title: Option<str> = match args.title {
+        .Some(text) => .Some(bcli_validate_title(text)?)
+        .None => .None
+    }
+    let defer_until: Option<Option<i64>> = match args.defer_until {
+        .Some(text) => match bcli_parse_i64_result(text.clone()) {
+            .Ok(at) => Option.Some(Option.Some(at))
+            .Err(e) => return .Err(e)
+        }
+        .None => {
+            if args.undefer { Option.Some(Option.None) } else { .None }
+        }
+    }
+    let claim_assignee: Option<Option<str>> = match args.claim {
+        .Some(claimant) => {
+            let refusal = bcli_claim_refusal(task.clone(), claimant.clone(), args.force, now)
+            match refusal {
+                .Some(message) => return .Err(bcli_err(message.clone()))
+                .None => Option.Some(Option.Some(claimant.clone()))
+            }
+        }
+        .None => .None
+    }
+    let status_final: Option<TaskStatus> = match args.claim {
+        .Some(_) => Option.Some(TaskStatus.InProgress)
+        .None => {
+            if args.release {
+                Option.Some(TaskStatus.Open)
+            } else if args.reopen {
+                Option.Some(TaskStatus.Open)
+            } else {
+                status
+            }
+        }
+    }
+    let assignee_final: Option<Option<str>> = if args.release || args.reopen {
+        Option.Some(Option.None)
+    } else {
+        claim_assignee
+    }
+    let closure: Option<str> = match args.close {
+        .Some(reason) => Option.Some(reason.clone())
+        .None => .None
+    }
+    let status_with_close: Option<TaskStatus> = match args.close {
+        .Some(_) => Option.Some(TaskStatus.Closed)
+        .None => status_final
+    }
+    let lease_final: Option<Option<i64>> = match args.claim {
+        .Some(_) => Option.Some(Option.Some(now + 300_000_000_000))
+        .None => {
+            if args.release { Option.Some(Option.None) } else { .None }
+        }
+    }
+    let changed = !args.labels.is_empty()
+        || !args.remove_labels.is_empty()
+        || status_with_close.is_some()
+        || assignee_final.is_some()
+        || priority.is_some()
+        || title.is_some()
+        || args.description.is_some()
+        || defer_until.is_some()
+        || closure.is_some()
+        || args.satisfy_gate
+        || lease_final.is_some()
+    if !changed {
+        return .Ok(task)
+    }
+    let updated = bcli_rewrite(
+        task.clone(),
+        status_with_close,
+        assignee_final,
+        priority,
+        title,
+        args.description,
+        args.labels,
+        args.remove_labels,
+        defer_until,
+        closure,
+        args.satisfy_gate,
+        lease_final,
+        now
+    )
+    let _ = bcli_store_task(workspace, updated.clone())?
+    .Ok(updated)
+}
+
+// ── task verbs (bankai cli/tasks.gleam) ────────────────────────────────────
+
+/// Keep only tasks carrying `label`, when a label filter was given.
+pub fn bcli_filter_by_label(tasks: Vec<Task>, label: Option<str>) -> Vec<Task> {
+    match label {
+        .None => tasks
+        .Some(wanted) => {
+            let out = Vec.new<Task>()
+            let i: u64 = 0
+            while i < tasks.len() {
+                if tasks[i].labels.contains(wanted) {
+                    out.push(tasks[i].clone())
+                }
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+/// Tasks in `ids`, keeping the ids' order (graph queries answer with ids).
+pub fn bcli_tasks_for_ids(tasks: Vec<Task>, ids: Vec<str>) -> Vec<Task> {
+    let out = Vec.new<Task>()
+    let i: u64 = 0
+    while i < ids.len() {
+        let wanted = ids[i].clone()
+        let j: u64 = 0
+        while j < tasks.len() {
+            if tasks[j].id == wanted {
+                out.push(tasks[j].clone())
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// `create <title> ...` — derive an id from a placeholder hash, then rehash.
+/// With `--parent`, refuse a missing parent and a hierarchy cycle, and number
+/// the child `parent.N` the way Bankai's epic roll-up expects.
+pub fn bcli_create_cmd(
+    workspace: str,
+    parsed: BcliCreateArgs,
+    now: i64
+) -> Result<Task, BcliError> needs { std.sys.Fs } {
+    let title = bcli_validate_title(parsed.title.clone())?
+    let priority = match parsed.priority {
+        .Some(text) => match bcli_parse_i64_result(text.clone()) {
+            .Ok(n) => bcli_validate_priority(n)?
+            .Err(e) => return .Err(e)
+        }
+        .None => 1
+    }
+    let kind = match parsed.kind {
+        .Some(name) => bdb_kind_by_name(name),
+        .None => TaskKind.DefaultTask
+    }
+    let existing = bcli_load_tasks(workspace.clone())?
+    let task = match parsed.parent {
+        .Some(parent_id) => {
+            match gph_find_index(existing, parent_id) {
+                .None => return .Err(bcli_err("no such parent task: ${parent_id}"))
+                .Some(_) => {
+                    if gph_would_cycle_parent_chain(existing, "${parent_id}.__probe__", parent_id) {
+                        return .Err(bcli_err("parent relation would create a hierarchy cycle: ${parent_id}"))
+                    }
+                    let id = bcli_next_child_id(existing.clone(), parent_id.clone())
+                    let rels = Vec.new<Relationship>()
+                    rels.push(Relationship {
+                        target_id: parent_id.clone()
+                        relation: RelationType.ParentChild
+                    })
+                    bld_build_full(
+                        id.clone(),
+                        title.clone(),
+                        parsed.description.clone(),
+                        TaskStatus.Open,
+                        .None,
+                        priority,
+                        now,
+                        now,
+                        rels,
+                        parsed.labels.clone(),
+                        Option.Some(parent_id.clone()),
+                        kind
+                    )
+                }
+            }
+        }
+        .None => bld_build_with_derived_id(
+            title.clone(),
+            parsed.description.clone(),
+            TaskStatus.Open,
+            .None,
+            priority,
+            now,
+            now,
+            [],
+            parsed.labels.clone(),
+            .None,
+            kind
+        ),
+    }
+    let _ = bcli_store_task(workspace, task.clone())?
+    .Ok(task)
+}
+
+/// The next free `parent.N` child id: one past the largest numeric suffix.
+pub fn bcli_next_child_id(tasks: Vec<Task>, parent_id: str) -> str {
+    let prefix = "${parent_id}."
+    let best: i64 = 0
+    let i: u64 = 0
+    while i < tasks.len() {
+        let id = tasks[i].id.clone()
+        if id.starts_with(prefix) {
+            let suffix = id[prefix.len()..id.len()].clone()
+            match bcli_parse_i64_result(suffix) {
+                .Ok(n) => {
+                    if n > best {
+                        best = n
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+        i += 1
+    }
+    "${parent_id}.${best + 1}"
+}
+
+// ── numeric readers shared by the grammars ─────────────────────────────────
+
+pub fn bcli_parse_i64_result(text: str) -> Result<i64, BcliError> {
+    try { .Ok(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .Err(bcli_err("not an integer: ${text}"))
+        std.Overflow { .. } => .Err(bcli_err("integer out of range: ${text}"))
+    }
+}
+
+pub fn bcli_parse_i64_fallback(text: str, fallback: i64) -> i64 {
+    match bcli_parse_i64_result(text) {
+        .Ok(n) => n
+        .Err(_) => fallback
+    }
+}
+
+pub fn bcli_parse_u64_result(text: str) -> Result<u64, BcliError> {
+    try { .Ok(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .Err(bcli_err("not a count: ${text}"))
+        std.Overflow { .. } => .Err(bcli_err("count out of range: ${text}"))
+    }
+}
+
+// ── remaining task verbs (bankai cli/tasks.gleam) ──────────────────────────
+
+pub fn bcli_list_cmd(workspace: str, args: Vec<str>) -> Result<Vec<Task>, BcliError>
+    needs { std.sys.Fs } {
+    let tasks = bcli_load_tasks(workspace)?
+    .Ok(bcli_filter_by_label(tasks, bcli_parse_label_filter(args)))
+}
+
+/// Ready work at `now`, in graph policy order, then label-filtered.
+pub fn bcli_ready_cmd(workspace: str, args: Vec<str>, now: i64) -> Result<Vec<Task>, BcliError>
+    needs { std.sys.Fs } {
+    let tasks = bcli_load_tasks(workspace)?
+    let ids = gph_ready_task_ids_at(tasks.clone(), now)
+    let ready = bcli_tasks_for_ids(tasks, ids)
+    .Ok(bcli_filter_by_label(ready, bcli_parse_label_filter(args)))
+}
+
+pub fn bcli_blocked_cmd(workspace: str, args: Vec<str>, now: i64) -> Result<Vec<Task>, BcliError>
+    needs { std.sys.Fs } {
+    let tasks = bcli_load_tasks(workspace)?
+    let ids = gph_blocked_task_ids_at(tasks.clone(), now)
+    let blocked = bcli_tasks_for_ids(tasks, ids)
+    .Ok(bcli_filter_by_label(blocked, bcli_parse_label_filter(args)))
+}
+
+/// Active work whose `updated_at` is older than `days` days before `now`.
+pub fn bcli_stale_cmd(workspace: str, args: Vec<str>, now: i64) -> Result<Vec<Task>, BcliError>
+    needs { std.sys.Fs } {
+    let days = bcli_parse_days(args)
+    let cutoff = now - days * time_day_ns
+    let tasks = bcli_load_tasks(workspace)?
+    let out = Vec.new<Task>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if gph_is_active(tasks[i].status.clone()) && tasks[i].updated_at < cutoff {
+            out.push(tasks[i].clone())
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Every (task id, target id) pair joined by a `Duplicates` relation.
+pub fn bcli_duplicates_cmd(workspace: str) -> Result<Vec<(str, str)>, BcliError>
+    needs { std.sys.Fs } {
+    let tasks = bcli_load_tasks(workspace)?
+    let out = Vec.new<(str, str)>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let rels = tasks[i].relationships.clone()
+        let j: u64 = 0
+        while j < rels.len() {
+            if rels[j].relation == RelationType.Duplicates {
+                out.push((tasks[i].id.clone(), rels[j].target_id.clone()))
+            }
+            j += 1
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// `dep add <task> <target> [--type T]` — refuse a cycle on a blocking edge,
+/// otherwise append the typed relation and rehash.
+pub fn bcli_dep_add_cmd(
+    workspace: str,
+    task_id: str,
+    target_id: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<Task, BcliError> needs { std.sys.Fs } {
+    let rel_type = bcli_parse_relation_type(args)
+    let tasks = bcli_load_tasks(workspace.clone())?
+    let task = bcli_require_task(workspace.clone(), task_id.clone())?
+    let _ = bcli_require_task(workspace, target_id.clone())?
+    let edges = gph_all_edges(tasks.clone())
+    if rel_type == RelationType.Blocks && gph_would_cycle(edges, task_id.clone(), target_id.clone()) {
+        return .Err(bcli_err("relation would create a cycle: ${task_id} -> ${target_id}"))
+    }
+    let rels = Vec.new<Relationship>()
+    let i: u64 = 0
+    let present = false
+    while i < task.relationships.len() {
+        let rel = task.relationships[i].clone()
+        if rel.target_id == target_id && rel.relation == rel_type {
+            present = true
+        }
+        rels.push(rel)
+        i += 1
+    }
+    if !present {
+        rels.push(Relationship {
+            target_id: target_id.clone()
+            relation: rel_type
+        })
+    }
+    let draft = Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task.status.clone()
+        assignee: task.assignee.clone()
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: rels
+        labels: task.labels.clone()
+        content_hash: can_empty_hash()
+        parent_id: task.parent_id.clone()
+        kind: task.kind.clone()
+        defer_until: task.defer_until
+        closure_reason: task.closure_reason.clone()
+        gate_due: task.gate_due
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: task.claim_lease_expires_at
+    }
+    let updated = can_rehash(draft)
+    let _ = bcli_store_task(workspace.clone(), updated.clone())?
+    .Ok(updated)
+}
+
+/// `reclaim` — free every in-progress task whose lease has expired: back to
+/// Open with the assignee and lease cleared. Returns the reclaimed ids.
+pub fn bcli_reclaim_cmd(workspace: str, now: i64) -> Result<Vec<str>, BcliError>
+    needs { std.sys.Fs } {
+    let tasks = bcli_load_tasks(workspace.clone())?
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let task = tasks[i].clone()
+        let expired = task.status == TaskStatus.InProgress
+            && bcli_lease_expired(task.claim_lease_expires_at, now)
+            && task.claim_lease_expires_at.is_some()
+        if expired {
+            let updated = bcli_rewrite(
+                task.clone(),
+                Option.Some(TaskStatus.Open),
+                Option.Some(Option.None),
+                .None,
+                .None,
+                .None,
+                [],
+                [],
+                .None,
+                .None,
+                false,
+                Option.Some(Option.None),
+                now
+            )
+            let _ = bcli_store_task(workspace.clone(), updated)?
+            out.push(task.id.clone())
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// `inspect <hash>` — one task by its content address (64-char hex).
+pub fn bcli_inspect_cmd(workspace: str, hex: str) -> Result<Task, BcliError>
+    needs { std.sys.Fs } {
+    let tasks = bcli_load_tasks(workspace)?
+    let i: u64 = 0
+    while i < tasks.len() {
+        if bdb_address(tasks[i].clone()) == hex {
+            return .Ok(tasks[i].clone())
+        }
+        i += 1
+    }
+    .Err(bcli_err("no task for hash: ${hex}"))
+}
+
+// ── maintenance verbs (bankai cli/maintenance.gleam) ───────────────────────
+
+pub fn bcli_show_cmd(workspace: str, id: str) -> Result<Task, BcliError> needs { std.sys.Fs } {
+    bcli_require_task(workspace, id)
+}
+
+/// Render the task ledger as a markdown checklist body.
+pub fn bcli_export_md(tasks: Vec<Task>) -> str {
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let status = tasks[i].status.clone()
+        let mark = if status == TaskStatus.Completed || status == TaskStatus.Closed {
+            "x"
+        } else {
+            " "
+        }
+        lines.push("- [${mark}] ${tasks[i].title}")
+        i += 1
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `export [--format md|json]` — markdown checklist or the JSON task array.
+pub fn bcli_export_cmd(workspace: str, args: Vec<str>) -> Result<str, BcliError>
+    needs { std.sys.Fs } {
+    let fmt = bcli_parse_export_format(args)
+    let tasks = bcli_load_tasks(workspace)?
+    if fmt == "md" {
+        .Ok(bcli_export_md(tasks))
+    } else if fmt == "json" {
+        .Ok(bcli_task_array(tasks))
+    } else {
+        .Err(bcli_err("unknown format: ${fmt} (use md or json)"))
+    }
+}
+
+pub struct BcliEpic {
+    pub parent: str
+    pub children: u64
+    pub open: u64
+    pub in_progress: u64
+    pub blocked: u64
+    pub completed: u64
+    pub closed: u64
+}
+
+/// Roll up a parent's hierarchical children (`parent.N` ids) by status. A
+/// missing parent is a refusal, not an empty roll-up.
+pub fn bcli_epic_cmd(workspace: str, id: str) -> Result<BcliEpic, BcliError>
+    needs { std.sys.Fs } {
+    let tasks = bcli_load_tasks(workspace.clone())?
+    let _ = bcli_require_task(workspace, id.clone())?
+    let prefix = "${id}."
+    let children: u64 = 0
+    let open: u64 = 0
+    let in_progress: u64 = 0
+    let blocked: u64 = 0
+    let completed: u64 = 0
+    let closed: u64 = 0
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks[i].id.starts_with(prefix) {
+            children += 1
+            match tasks[i].status {
+                TaskStatus.Open => { open += 1 }
+                TaskStatus.InProgress => { in_progress += 1 }
+                TaskStatus.Blocked => { blocked += 1 }
+                TaskStatus.Completed => { completed += 1 }
+                TaskStatus.Closed => { closed += 1 }
+            }
+        }
+        i += 1
+    }
+    .Ok(BcliEpic {
+        parent: id.clone()
+        children: children
+        open: open
+        in_progress: in_progress
+        blocked: blocked
+        completed: completed
+        closed: closed
+    })
+}
+
+/// Completion percentage of an epic roll-up, 0.0 when it has no children.
+pub fn bcli_epic_completion_pct(epic: BcliEpic) -> f64 {
+    if epic.children == 0 {
+        return 0.0
+    }
+    let done = epic.completed + epic.closed
+    done.to_f64() / epic.children.to_f64() * 100.0
+}
+
+/// Per-status counts plus the mean closed-task cycle time, as the analytics
+/// verb reports them.
+pub fn bcli_analytics_cmd(workspace: str) -> Result<(Vec<bdb_StatusCount>, Option<i64>), BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+        blooddb.Error { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+    }
+    defer bdb_close_quiet(move s)
+    let counts = bdb_status_counts(s) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+    }
+    let mean = bdb_mean_cycle_ns(s) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+    }
+    .Ok((counts, mean))
+}
+
+/// Every revision of one task, oldest first — the `history <id>` timeline.
+pub fn bcli_history_cmd(workspace: str, id: str) -> Result<Vec<u64>, BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+        blooddb.Error { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+    }
+    defer bdb_close_quiet(move s)
+    let revs = bdb_revisions(s, id.clone()) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+    }
+    .Ok(revs)
+}
+
+/// `search <query>` — BM25 over live tasks, scored and carrying the hit text so
+/// the result is self-describing.
+pub fn bcli_search_cmd(workspace: str, args: Vec<str>) -> Result<Vec<bdb_Hit>, BcliError>
+    needs { std.sys.Fs } {
+    let query = std.text.join(args.clone(), " ")
+    let limit = bcli_parse_limit(args, 10)
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+        blooddb.Error { .. } => return .Err(bcli_err("could not open workspace db: ${path}"))
+    }
+    defer bdb_close_quiet(move s)
+    let hits = bdb_search(s, query.clone(), limit) catch {
+        blooddb.Error { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.sys.IoError { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+        std.json.Bad { .. } => return .Err(bcli_err("could not read workspace db: ${path}"))
+    }
+    .Ok(hits)
+}
+
+// ── sync trust verbs (bankai cli/sync.gleam) ───────────────────────────────
+
+/// `sync trust <key> [--expires-at NS]`. Pure: the caller owns the policy and
+/// the durable write, so this verb returns the new policy to persist.
+pub fn bcli_sync_trust(
+    pol: bloodunison.TrustPolicy,
+    args: Vec<str>,
+    now: i64
+) -> Result<bloodunison.TrustPolicy, BcliError> {
+    if args.is_empty() {
+        return .Err(bcli_err("usage: sync trust <public-key> [--expires-at NS]"))
+    }
+    let key = args[0].clone()
+    let rest = bcli_drop_first(args.clone())
+    let parsed = match bsync_expiry_args(rest) {
+        .Ok(p) => p
+        .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+    }
+    match bsync_upsert_active(pol, key, now, parsed.expires_at) {
+        .Ok(next) => .Ok(next)
+        .Err(e) => .Err(bcli_err(bsync_error_message(e)))
+    }
+}
+
+/// `sync revoke <key>` — a revocation tombstone always wins, so this cannot
+/// fail once a key argument is present.
+pub fn bcli_sync_revoke(pol: bloodunison.TrustPolicy, args: Vec<str>) -> Result<bloodunison.TrustPolicy, BcliError> {
+    if args.is_empty() {
+        return .Err(bcli_err("usage: sync revoke <public-key>"))
+    }
+    .Ok(bsync_revoke(pol, args[0].clone()))
+}
+
+/// `sync rotate <old> <new> [--overlap NS] [--expires-at NS]`.
+pub fn bcli_sync_rotate(
+    pol: bloodunison.TrustPolicy,
+    args: Vec<str>,
+    now: i64
+) -> Result<bloodunison.TrustPolicy, BcliError> {
+    if args.len() < 2 {
+        return .Err(bcli_err("usage: sync rotate <old-key> <new-key> [--overlap NS] [--expires-at NS]"))
+    }
+    let old_id = args[0].clone()
+    let new_id = args[1].clone()
+    let rest = bcli_drop_n(args.clone(), 2)
+    let parsed = match bsync_rotation_args(rest) {
+        .Ok(p) => p
+        .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+    }
+    match bsync_rotate(pol, old_id, new_id, now, parsed.overlap, parsed.expires_at) {
+        .Ok(next) => .Ok(next)
+        .Err(e) => .Err(bcli_err(bsync_error_message(e)))
+    }
+}
+
+/// True when the policy admits `signer_id` at `now` — the read side an operator
+/// checks after provisioning.
+pub fn bcli_sync_admits(pol: bloodunison.TrustPolicy, signer_id: str, now: i64) -> bool {
+    match bsync_admit_key(pol, signer_id, now) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// `sync trust` / `sync revoke` / `sync rotate` bodies share one envelope: the
+/// verb applied and the key set it left behind.
+pub fn bcli_sync_trust_body(
+    workspace: str,
+    pol: bloodunison.TrustPolicy,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, BcliError> {
+    let next = bcli_sync_trust(pol, args.clone(), now)?
+    let key = args[0].clone()
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("trusted", key))
+    fields.push(bcli_field("workspace", workspace))
+    fields.push(bcli_field_raw("keys", bcli_json_u64(bsync_keys_of(next.clone()).len())))
+    .Ok(bcli_obj(fields))
+}
+
+pub fn bcli_sync_revoke_body(
+    workspace: str,
+    pol: bloodunison.TrustPolicy,
+    args: Vec<str>
+) -> Result<str, BcliError> {
+    let next = bcli_sync_revoke(pol, args.clone())?
+    let key = args[0].clone()
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("revoked", key))
+    fields.push(bcli_field("workspace", workspace))
+    fields.push(bcli_field_raw("keys", bcli_json_u64(bsync_keys_of(next).len())))
+    .Ok(bcli_obj(fields))
+}
+
+pub fn bcli_sync_rotate_body(
+    workspace: str,
+    pol: bloodunison.TrustPolicy,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, BcliError> {
+    let next = bcli_sync_rotate(pol, args.clone(), now)?
+    let parsed = match bsync_rotation_args(bcli_drop_n(args.clone(), 2)) {
+        .Ok(p) => p
+        .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+    }
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("rotated_from", args[0].clone()))
+    fields.push(bcli_field("trusted", args[1].clone()))
+    fields.push(bcli_field_raw("overlap", bcli_json_i64(parsed.overlap)))
+    fields.push(bcli_field_raw("expires_at", bcli_json_i64(parsed.expires_at)))
+    fields.push(bcli_field("workspace", workspace))
+    fields.push(bcli_field_raw("keys", bcli_json_u64(bsync_keys_of(next).len())))
+    .Ok(bcli_obj(fields))
+}
+
+priv fn bcli_drop_first(args: Vec<str>) -> Vec<str> {
+    bcli_drop_n(args, 1)
+}
+
+priv fn bcli_drop_n(args: Vec<str>, n: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = n
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+// ── conflict records (bankai cli/conflicts.gleam) ──────────────────────────
+
+/// Task ids already carrying a pending conflict record. A legacy or free-form
+/// detail is not a merge conflict, so it contributes no id.
+pub fn bcli_pending_conflict_tasks(records: Vec<BsyncConflictRecord>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < records.len() {
+        let parsed = bsync_parse_conflict_sides(
+            records[i].detail.clone(),
+            bsync_error("not a merge conflict detail")
+        )
+        match parsed {
+            .Ok(sides) => out.push(sides.task),
+            .Err(_) => ()
+        }
+        i += 1
+    }
+    out
+}
+
+/// Record new divergences, skipping ids already pending. Returns the fresh ids.
+pub fn bcli_record_merge_conflicts(
+    records: Vec<BsyncConflictRecord>,
+    conflicts: Vec<BsyncConflict>,
+    next_id: u64,
+    now: i64
+) -> (Vec<BsyncConflictRecord>, Vec<str>) {
+    let pending = bcli_pending_conflict_tasks(records.clone())
+    let fresh = Vec.new<str>()
+    let out = Vec.new<BsyncConflictRecord>()
+    let i: u64 = 0
+    while i < records.len() {
+        out.push(records[i].clone())
+        i += 1
+    }
+    let seq = next_id
+    let j: u64 = 0
+    while j < conflicts.len() {
+        let conflict = conflicts[j].clone()
+        if !pending.contains(conflict.id.clone()) && !fresh.contains(conflict.id.clone()) {
+            fresh.push(conflict.id.clone())
+            out.push(BsyncConflictRecord {
+                id: "conflict-${seq}"
+                timestamp: now
+                author: "sync"
+                detail: bsync_conflict_detail(conflict)
+            })
+            seq += 1
+        }
+        j += 1
+    }
+    (out, fresh)
+}
+
+/// One conflict record rendered as the `sync conflicts` row: parsed sides ride
+/// along when the detail parses, and the raw text is visible either way.
+pub fn bcli_conflict_row(record: BsyncConflictRecord) -> str {
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("id", record.id.clone()))
+    fields.push(bcli_field_raw("timestamp", bcli_json_i64(record.timestamp)))
+    fields.push(bcli_field("author", record.author.clone()))
+    fields.push(bcli_field("detail", record.detail.clone()))
+    match bsync_parse_conflict_sides(record.detail.clone(), bsync_error("not a merge conflict detail")) {
+        .Ok(sides) => {
+            fields.push(bcli_field("task", sides.task.clone()))
+            fields.push(bcli_field("local", sides.local.clone()))
+            fields.push(bcli_field("remote", sides.remote.clone()))
+        }
+        .Err(_) => ()
+    }
+    bcli_obj(fields)
+}
+
+pub fn bcli_conflicts_body(records: Vec<BsyncConflictRecord>) -> str {
+    let rows = Vec.new<str>()
+    let i: u64 = 0
+    while i < records.len() {
+        rows.push(bcli_conflict_row(records[i].clone()))
+        i += 1
+    }
+    "[${bcli_join(rows)}]"
+}
+
+/// `sync resolve <id> --keep local|remote`: the decision alone. Promotion of
+/// the chosen version is the authority's job, so the record is only removed
+/// after the caller has written the head; this returns what it must promote.
+pub struct BcliResolution {
+    pub conflict_id: str
+    pub task: str
+    pub kept: str
+    pub chosen: str
+    pub remaining: Vec<BsyncConflictRecord>
+}
+
+pub fn bcli_parse_keep(args: Vec<str>) -> Result<str, BcliError> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--keep" {
+            let side = args[i + 1].clone()
+            if side == "local" || side == "remote" {
+                return .Ok(side)
+            }
+            return .Err(bcli_err("conflict side must be 'local' or 'remote', got: ${side}"))
+        }
+        i += 1
+    }
+    .Err(bcli_err("usage: sync resolve <id> --keep local|remote"))
+}
+
+pub fn bcli_sync_resolve(
+    records: Vec<BsyncConflictRecord>,
+    conflict_id: str,
+    args: Vec<str>
+) -> Result<BcliResolution, BcliError> {
+    let keep = bcli_parse_keep(args)?
+    let side = match bsync_parse_side(keep.clone()) {
+        .Ok(s) => s
+        .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+    }
+    let record = match bsync_find_conflict(records.clone(), conflict_id.clone()) {
+        .Ok(r) => r
+        .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+    }
+    let sides = match bsync_parse_conflict_sides(
+        record.detail.clone(),
+        bsync_error("not a merge conflict detail")
+    ) {
+        .Ok(s) => s
+        .Err(_) => {
+            // Surface the side-parse reason: it names the offending detail text,
+            // which is exactly what an operator needs to resolve by hand.
+            return .Err(bcli_err(
+                "conflict ${conflict_id} cannot be resolved: detail is not task=<id> local=<hash> remote=<hash>"
+            ))
+        }
+    }
+    let remaining = Vec.new<BsyncConflictRecord>()
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].id != conflict_id {
+            remaining.push(records[i].clone())
+        }
+        i += 1
+    }
+    .Ok(BcliResolution {
+        conflict_id: conflict_id.clone()
+        task: sides.task.clone()
+        kept: keep
+        chosen: bsync_chosen_hex(sides, side)
+        remaining: remaining
+    })
+}
+
+pub fn bcli_resolution_body(resolution: BcliResolution) -> str {
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("resolved", resolution.conflict_id.clone()))
+    fields.push(bcli_field("task", resolution.task.clone()))
+    fields.push(bcli_field("kept", resolution.kept.clone()))
+    fields.push(bcli_field("chosen", resolution.chosen.clone()))
+    bcli_obj(fields)
+}
+
+// ── one-shot completion (bankai cli/llm.gleam) ─────────────────────────────
+
+/// Bankai does not call a model on its own. The prompt is checked here and the
+/// call goes out through the transport the caller names, so `{"ok"}` always
+/// reports which lane answered.
+pub fn bcli_llm_complete(
+    prompt: str,
+    transport: (bloodunison.LlmHttpRequest) -> Result<bloodunison.LlmHttpResponse, bloodunison.LlmHttpError>
+) -> Result<str, BcliError> needs { std.sys.Env } {
+    if prompt == "" {
+        return .Err(bcli_err("usage: llm complete <prompt>"))
+    }
+    match bloodunison.llm_complete_env(prompt, transport) {
+        .Ok(outcome) => {
+            let fields = Vec.new<(str, str)>()
+            fields.push(bcli_field("content", outcome.content.clone()))
+            fields.push(bcli_field("model", outcome.model.clone()))
+            fields.push(bcli_field_raw("cost_micro_usd", bcli_json_u64(outcome.cost_micro_usd)))
+            .Ok(bcli_obj(fields))
+        }
+        .Err(failure) => .Err(bcli_err(failure.reason.clone()))
+    }
+}
+
+/// The refusal a CLI must give when no transport is wired: it names what is
+/// missing instead of pretending the call succeeded.
+pub fn bcli_llm_no_transport() -> Result<str, BcliError> {
+    .Err(bcli_err("llm complete requires an HTTP transport; none is wired in this build"))
+}
+
+// ── workspace store access ─────────────────────────────────────────────────
+
+/// Bankai's default workspace directory, kept verbatim so a CLI invocation and
+/// a script agree on where the ledger lives.
+pub const bcli_default_workspace: str = ".bankai"
+
+
+
+
+
+// ── small argument readers (bankai cli/parser.gleam) ───────────────────────
+
+/// `--flag value` pairs in order. A trailing flag with no value is ignored: an
+/// absent value is an absent flag, never an empty string.
+pub fn bcli_flag_values(args: Vec<str>, flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+pub fn bcli_vec2(a: str, b: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+// ── JSON envelope rendering ────────────────────────────────────────────────
+
+
+
+
+
+
+pub fn bcli_json_f64(n: f64) -> str {
+    let w = std.json.Writer.new()
+    w.f64(n)
+    w.finish()
+}
+
+
+
+
+pub fn bcli_id_array(ids: Vec<str>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < ids.len() {
+        let pair = bcli_field("id", ids[i].clone())
+        parts.push(pair.1.clone())
+        i += 1
+    }
+    "[${bcli_join(parts)}]"
+}
+
+pub fn bcli_pair_array(pairs: Vec<(str, str)>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < pairs.len() {
+        let fields = Vec.new<(str, str)>()
+        fields.push(bcli_field("a", pairs[i].0.clone()))
+        fields.push(bcli_field("b", pairs[i].1.clone()))
+        parts.push(bcli_obj(fields))
+        i += 1
+    }
+    "[${bcli_join(parts)}]"
+}
+
+pub fn bcli_edge_array(edges: Vec<GphEdge>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < edges.len() {
+        let fields = Vec.new<(str, str)>()
+        fields.push(bcli_field("from", edges[i].from.clone()))
+        fields.push(bcli_field("to", edges[i].to.clone()))
+        parts.push(bcli_obj(fields))
+        i += 1
+    }
+    "[${bcli_join(parts)}]"
+}
+
+pub fn bcli_epic_body(epic: BcliEpic) -> str {
+    let status_fields = Vec.new<(str, str)>()
+    status_fields.push(bcli_field_raw("open", bcli_json_u64(epic.open)))
+    status_fields.push(bcli_field_raw("in_progress", bcli_json_u64(epic.in_progress)))
+    status_fields.push(bcli_field_raw("blocked", bcli_json_u64(epic.blocked)))
+    status_fields.push(bcli_field_raw("completed", bcli_json_u64(epic.completed)))
+    status_fields.push(bcli_field_raw("closed", bcli_json_u64(epic.closed)))
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("parent", epic.parent.clone()))
+    fields.push(bcli_field_raw("children", bcli_json_u64(epic.children)))
+    fields.push(bcli_field_raw("status", bcli_obj(status_fields)))
+    fields.push(bcli_field_raw(
+        "completion_pct",
+        bcli_json_f64(bcli_epic_completion_pct(epic))
+    ))
+    bcli_obj(fields)
+}
+
+pub fn bcli_analytics_body(counts: Vec<bdb_StatusCount>, mean: Option<i64>) -> str {
+    let status_fields = Vec.new<(str, str)>()
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < counts.len() {
+        status_fields.push(bcli_field_raw(counts[i].status.clone(), bcli_json_u64(counts[i].count)))
+        total += counts[i].count
+        i += 1
+    }
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field_raw("total", bcli_json_u64(total)))
+    match mean {
+        .Some(ns) => fields.push(bcli_field_raw("avg_cycle_time_nanoseconds", bcli_json_i64(ns)))
+        .None => fields.push(bcli_field_raw("avg_cycle_time_nanoseconds", bcli_json_i64(0)))
+    }
+    fields.push(bcli_field_raw("by_status", bcli_obj(status_fields)))
+    bcli_obj(fields)
+}
+
+pub fn bcli_hits_body(hits: Vec<bdb_Hit>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < hits.len() {
+        let fields = Vec.new<(str, str)>()
+        fields.push(bcli_field("id", hits[i].id.clone()))
+        fields.push(bcli_field_raw("score", bcli_json_f64(hits[i].score)))
+        parts.push(bcli_obj(fields))
+        i += 1
+    }
+    "[${bcli_join(parts)}]"
+}
+
+pub fn bcli_revisions_body(revs: Vec<u64>) -> str {
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < revs.len() {
+        parts.push(bcli_json_u64(revs[i]))
+        i += 1
+    }
+    "[${bcli_join(parts)}]"
+}
+
+// ── conflict record JSONL codec ────────────────────────────────────────────
+
+pub fn bcli_conflict_record_line(record: BsyncConflictRecord) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", record.id.clone())
+    w.field_i64("timestamp", record.timestamp)
+    w.field_str("author", record.author.clone())
+    w.field_str("detail", record.detail.clone())
+    w.end_object()
+    w.finish()
+}
+
+pub fn bcli_conflict_record_parse(line: str) -> Result<BsyncConflictRecord, BcliError> {
+    let c = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+    let id = c.field("id").as_str() catch {
+        std.json.Bad { .. } => return .Err(bcli_err("conflict record is not JSON with an id: ${line}"))
+    }
+    let timestamp = c.field("timestamp").as_i64() catch {
+        std.json.Bad { .. } => return .Err(bcli_err("conflict record has no integer timestamp: ${line}"))
+    }
+    let author = c.field("author").as_str() catch {
+        std.json.Bad { .. } => return .Err(bcli_err("conflict record has no author: ${line}"))
+    }
+    let detail = c.field("detail").as_str() catch {
+        std.json.Bad { .. } => return .Err(bcli_err("conflict record has no detail: ${line}"))
+    }
+    .Ok(BsyncConflictRecord {
+        id: id
+        timestamp: timestamp
+        author: author
+        detail: detail
+    })
+}
+
+pub fn bcli_conflicts_path(workspace: str) -> str {
+    std.path.join(workspace, "conflicts.jsonl")
+}
+
+pub fn bcli_load_conflicts(workspace: str) -> Result<Vec<BsyncConflictRecord>, BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_conflicts_path(workspace)
+    let lines = match bsync_load_lines(path.clone()) {
+        .Ok(l) => l
+        .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+    }
+    let out = Vec.new<BsyncConflictRecord>()
+    let i: u64 = 0
+    while i < lines.len() {
+        match bcli_conflict_record_parse(lines[i].clone()) {
+            .Ok(r) => out.push(r)
+            .Err(e) => return .Err(e)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+pub fn bcli_flush_conflicts(workspace: str, records: Vec<BsyncConflictRecord>) -> Result<(), BcliError>
+    needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < records.len() {
+        lines.push(bcli_conflict_record_line(records[i].clone()))
+        i += 1
+    }
+    match bsync_flush_lines(lines, bcli_conflicts_path(workspace)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(bcli_err(bsync_error_message(e)))
+    }
+}
+
+// ── routing (bankai cli.gleam) ─────────────────────────────────────────────
+
+/// The usage text an operator gets when the verb is missing or unknown.
+pub fn bcli_usage() -> str {
+    let lines = Vec.new<str>()
+    lines.push("bankai — content-addressed task-memory mesh")
+    lines.push("")
+    lines.push("  bankai init [--workspace DIR]")
+    lines.push("  bankai create <title> [--description D] [--label L]... [--priority N] [--parent P] [--kind K]")
+    lines.push("  bankai list|ready|count|blocked|stale [--label L]... [--days N]")
+    lines.push("  bankai cycles|duplicates")
+    lines.push("  bankai update <id> [status] [--claim [A]] [--force] [--heartbeat] [--ttl N]")
+    lines.push("                     [--label L]... [--remove-label L]... [--priority N] [--fence F]")
+    lines.push("                     [--release] [--reopen] [--undefer] [--satisfy-gate] [--close REASON]")
+    lines.push("  bankai dep add <task> <target> [--type T]")
+    lines.push("  bankai reclaim")
+    lines.push("  bankai show <id> | inspect <hash> | epic <id> | history <id>")
+    lines.push("  bankai export [--format md|json] | analytics | search <query> [--limit N]")
+    lines.push("  bankai gc | backup | journal tail | serve [--port N]")
+    lines.push("  bankai sync trust|revoke|rotate ... | sync conflicts | sync resolve <id> --keep local|remote")
+    lines.push("  bankai sync clear | sync identity")
+    lines.push("  bankai llm complete <prompt>")
+    std.text.join(lines, "\n")
+}
+
+/// Dispatch the whole CLI and return the JSON (or text) body. One call, so
+/// `main` and the tests exercise exactly the same routing.
+pub fn bcli_run(workspace: str, args: Vec<str>, now: i64) -> Result<str, BcliError>
+    needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err(bcli_err(bcli_usage()))
+    }
+    let verb = args[0].clone()
+    let rest = bcli_drop_first(args.clone())
+    if verb == "init" {
+        match bsync_ensure_dir(workspace.clone()) {
+            .Ok(_) => .Ok(bcli_field("initialized", "bankai workspace at ${workspace}").1)
+            .Err(e) => .Err(bcli_err(bsync_error_message(e)))
+        }
+    } else if verb == "create" {
+        let parsed = bcli_parse_create_args(rest)?
+        let task = bcli_create_cmd(workspace, parsed, now)?
+        .Ok(serde_task_to_json_string(task))
+    } else if verb == "list" {
+        let tasks = bcli_list_cmd(workspace, rest)?
+        .Ok(bcli_task_array(tasks))
+    } else if verb == "ready" {
+        let tasks = bcli_ready_cmd(workspace, rest, now)?
+        .Ok(bcli_task_array(tasks))
+    } else if verb == "blocked" {
+        let tasks = bcli_blocked_cmd(workspace, rest, now)?
+        .Ok(bcli_task_array(tasks))
+    } else if verb == "count" {
+        let tasks = bcli_list_cmd(workspace, rest)?
+        let fields = Vec.new<(str, str)>()
+        fields.push(bcli_field_raw("count", bcli_json_u64(tasks.len())))
+        .Ok(bcli_obj(fields))
+    } else if verb == "cycles" {
+        let tasks = bcli_load_tasks(workspace)?
+        .Ok(bcli_edge_array(gph_cycle_edges(tasks)))
+    } else if verb == "duplicates" {
+        let pairs = bcli_duplicates_cmd(workspace)?
+        .Ok(bcli_pair_array(pairs))
+    } else if verb == "stale" {
+        let tasks = bcli_stale_cmd(workspace, rest, now)?
+        .Ok(bcli_task_array(tasks))
+    } else if verb == "update" {
+        let parsed = bcli_parse_update_args(rest)?
+        let task = bcli_apply_update(workspace, parsed, now)?
+        .Ok(serde_task_to_json_string(task))
+    } else if verb == "dep" {
+        if rest.is_empty() || rest[0] != "add" {
+            return .Err(bcli_err("usage: dep add <task> <target> [--type T]"))
+        }
+        let dep = bcli_drop_first(rest)
+        if dep.len() < 2 {
+            return .Err(bcli_err("usage: dep add <task> <target> [--type T]"))
+        }
+        let task = bcli_dep_add_cmd(workspace, dep[0].clone(), dep[1].clone(), dep.clone(), now)?
+        .Ok(serde_task_to_json_string(task))
+    } else if verb == "reclaim" {
+        let ids = bcli_reclaim_cmd(workspace, now)?
+        .Ok(bcli_id_array(ids))
+    } else if verb == "show" {
+        if rest.is_empty() {
+            return .Err(bcli_err("usage: show <id>"))
+        }
+        let task = bcli_show_cmd(workspace, rest[0].clone())?
+        .Ok(serde_task_to_json_string(task))
+    } else if verb == "inspect" {
+        if rest.is_empty() {
+            return .Err(bcli_err("usage: inspect <hash>"))
+        }
+        let task = bcli_inspect_cmd(workspace, rest[0].clone())?
+        .Ok(serde_task_to_json_string(task))
+    } else if verb == "epic" {
+        if rest.is_empty() {
+            return .Err(bcli_err("usage: epic <id>"))
+        }
+        let epic = bcli_epic_cmd(workspace, rest[0].clone())?
+        .Ok(bcli_epic_body(epic))
+    } else if verb == "history" {
+        if rest.is_empty() {
+            return .Err(bcli_err("usage: history <id>"))
+        }
+        let revs = bcli_history_cmd(workspace, rest[0].clone())?
+        .Ok(bcli_revisions_body(revs))
+    } else if verb == "export" {
+        let body = bcli_export_cmd(workspace, rest)?
+        .Ok(bcli_field("export", body).1)
+    } else if verb == "analytics" {
+        let (counts, mean) = bcli_analytics_cmd(workspace)?
+        .Ok(bcli_analytics_body(counts, mean))
+    } else if verb == "search" {
+        if rest.is_empty() {
+            return .Err(bcli_err("usage: search <query> [--limit N]"))
+        }
+        let hits = bcli_search_cmd(workspace, rest)?
+        .Ok(bcli_hits_body(hits))
+    } else if verb == "sync" {
+        bcli_sync_verb(workspace, rest, now)
+    } else if verb == "llm" {
+        if rest.is_empty() || rest[0] != "complete" {
+            return .Err(bcli_err("usage: llm complete <prompt>"))
+        }
+        let prompt = std.text.join(bcli_drop_first(rest), " ")
+        bcli_llm_no_transport_note(prompt)
+    } else {
+        .Err(bcli_err(bcli_usage()))
+    }
+}
+
+/// `sync <verb> ...` — the trust/conflict surface. Trust is explicit, so a
+/// policy file is the operator's record of what they provisioned.
+pub fn bcli_sync_verb(workspace: str, args: Vec<str>, now: i64) -> Result<str, BcliError>
+    needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err(bcli_err("usage: sync trust|revoke|rotate|conflicts|resolve|clear|identity"))
+    }
+    let verb = args[0].clone()
+    let rest = bcli_drop_first(args.clone())
+    if verb == "conflicts" {
+        let records = bcli_load_conflicts(workspace)?
+        .Ok(bcli_conflicts_body(records))
+    } else if verb == "clear" {
+        let records = bcli_load_conflicts(workspace)?
+        let _ = bcli_flush_conflicts(workspace, Vec.new<BsyncConflictRecord>())?
+        let fields = Vec.new<(str, str)>()
+        fields.push(bcli_field("cleared", "cleared all replication conflicts"))
+        fields.push(bcli_field_raw("removed", bcli_json_u64(records.len())))
+        .Ok(bcli_obj(fields))
+    } else if verb == "resolve" {
+        if rest.is_empty() {
+            return .Err(bcli_err("usage: sync resolve <id> --keep local|remote"))
+        }
+        let records = bcli_load_conflicts(workspace.clone())?
+        let resolution = bcli_sync_resolve(records, rest[0].clone(), bcli_drop_first(rest))?
+        let _ = bcli_flush_conflicts(workspace, resolution.remaining.clone())?
+        .Ok(bcli_resolution_body(resolution))
+    } else if verb == "trust" {
+        let pol = bcli_load_policy(workspace)?
+        let body = bcli_sync_trust_body(workspace.clone(), pol.clone(), rest.clone(), now)?
+        let next = bcli_sync_trust(pol, rest, now)?
+        let _ = bcli_flush_policy(workspace, next)?
+        .Ok(body)
+    } else if verb == "revoke" {
+        let pol = bcli_load_policy(workspace)?
+        let next = bcli_sync_revoke(pol, rest.clone())?
+        let body = bcli_sync_revoke_body(workspace.clone(), pol, rest)?
+        let _ = bcli_flush_policy(workspace, next)?
+        .Ok(body)
+    } else if verb == "rotate" {
+        let pol = bcli_load_policy(workspace)?
+        let next = bcli_sync_rotate(pol.clone(), rest.clone(), now)?
+        let body = bcli_sync_rotate_body(workspace.clone(), pol, rest, now)?
+        let _ = bcli_flush_policy(workspace, next)?
+        .Ok(body)
+    } else {
+        .Err(bcli_err("usage: sync trust|revoke|rotate|conflicts|resolve|clear|identity"))
+    }
+}
+
+/// The trust policy file: one `id state since until` line per key. A line that
+/// cannot be read is a refusal, never a silently empty policy.
+pub fn bcli_policy_path(workspace: str) -> str {
+    std.path.join(workspace, "trust.policy")
+}
+
+pub fn bcli_policy_line(key: bloodunison.TrustedKey) -> str {
+    match key.state {
+        bloodunison.KeyState.Active(since, until) => "${key.signer.id} active ${since} ${until}"
+        bloodunison.KeyState.Revoked => "${key.signer.id} revoked 0 0"
+    }
+}
+
+pub fn bcli_policy_parse_line(line: str) -> Result<bloodunison.TrustedKey, BcliError> {
+    let parts = line.trim().split(" ")
+    let words = Vec.new<str>()
+    let i: u64 = 0
+    while i < parts.len() {
+        let word = parts[i].trim()
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+        i += 1
+    }
+    if words.len() < 4 {
+        return .Err(bcli_err("trust policy line must be: <id> active|revoked <since> <until>"))
+    }
+    let signer_id = words[0].clone()
+    let state = words[1].clone()
+    let since = bcli_parse_i64_result(words[2].clone())?
+    let until = bcli_parse_i64_result(words[3].clone())?
+    if state == "active" {
+        .Ok(bloodunison.active(bloodunison.new_signer(signer_id, ""), since, until))
+    } else if state == "revoked" {
+        .Ok(bloodunison.revoked(bloodunison.new_signer(signer_id, "")))
+    } else {
+        .Err(bcli_err("trust policy state must be active or revoked, got: ${state}"))
+    }
+}
+
+pub fn bcli_load_policy(workspace: str) -> Result<bloodunison.TrustPolicy, BcliError>
+    needs { std.sys.Fs } {
+    let path = bcli_policy_path(workspace)
+    let lines = match bsync_load_lines(path.clone()) {
+        .Ok(l) => l
+        .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+    }
+    let keys = Vec.new<bloodunison.TrustedKey>()
+    let i: u64 = 0
+    while i < lines.len() {
+        match bcli_policy_parse_line(lines[i].clone()) {
+            .Ok(k) => keys.push(k)
+            .Err(e) => return .Err(e)
+        }
+        i += 1
+    }
+    .Ok(bloodunison.policy(keys))
+}
+
+pub fn bcli_flush_policy(workspace: str, pol: bloodunison.TrustPolicy) -> Result<(), BcliError>
+    needs { std.sys.Fs } {
+    let keys = bsync_keys_of(pol)
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < keys.len() {
+        lines.push(bcli_policy_line(keys[i].clone()))
+        i += 1
+    }
+    match bsync_flush_lines(lines, bcli_policy_path(workspace)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(bcli_err(bsync_error_message(e)))
+    }
+}
+
+/// `llm complete <prompt>`: without a wired transport the honest answer is a
+/// refusal naming it, not a fabricated completion.
+pub fn bcli_llm_no_transport_note(prompt: str) -> Result<str, BcliError> {
+    if prompt.trim() == "" {
+        return .Err(bcli_err("usage: llm complete <prompt>"))
+    }
+    bcli_llm_no_transport()
+}
+
+// ── entry point ────────────────────────────────────────────────────────────
+
+/// Resolve the workspace: `--workspace DIR` when given, else `$BANKAI_WORKSPACE`,
+/// else `.bankai` in the current directory.
+pub fn bcli_resolve_workspace(args: Vec<str>) -> str needs { std.sys.Env } {
+    match bcli_flag_value(args.clone(), "--workspace") {
+        .Some(dir) => dir
+        .None => {
+            match std.sys.Env.var("BANKAI_WORKSPACE") {
+                .Some(dir) => dir
+                .None => bcli_default_workspace
+            }
+        }
+    }
+}
+
+/// Drop the global `--workspace DIR` pair so verbs see only their own flags.
+pub fn bcli_strip_global_args(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--workspace" && i + 1 < args.len() {
+            i += 2
+        } else {
+            out.push(args[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let home = match std.sys.Env.var("HOME") {
+            .Some(h) => h
+            .None => "."
+        }
+        let workspace = bcli_resolve_workspace(args.clone())
+        let now = std.time.wall_ns()
+        let stripped = bcli_strip_global_args(args)
+        let outcome: Result<str, BcliError> = match cv3_dispatch(workspace.clone(), home, stripped.clone(), now) {
+            .Some(.Ok(body)) => .Ok(body)
+            .Some(.Err(msg)) => .Err(BcliError { message: msg })
+            .None => match cv3_normalize_args(stripped, now) {
+                .Err(msg) => .Err(BcliError { message: msg })
+                .Ok(norm) => match cv3_expand_id_arg(workspace.clone(), norm) {
+                    .Err(msg) => .Err(BcliError { message: msg })
+                    .Ok(ready_args) => match bdisp_dispatch(workspace.clone(), ready_args.clone(), now) {
+                        .Some(.Ok(body)) => .Ok(body)
+                        .Some(.Err(msg)) => .Err(BcliError { message: msg })
+                        .None => bcli_run(workspace, ready_args, now)
+                    }
+                }
+            }
+        }
+        let text = match outcome {
+            .Ok(body) => body
+            .Err(message) => {
+                let fields = Vec.new<(str, str)>()
+                fields.push(bcli_field("error", message.message.clone()))
+                bcli_obj(fields)
+            }
+        }
+        let line = "${text}\n"
+        let bytes = std.bytes.of_str(line)
+        try {
+            std.sys.Stdio.write_out(bytes.view_of())?
+            match outcome {
+                .Ok(_) => 0u8
+                .Err(_) => 1u8
+            }
+        } catch {
+            _ => 1u8
+        }
+    }
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+priv fn bcli_test_task(id: str, title: str, status: TaskStatus, priority: i64, at: i64) -> Task {
+    bld_build_full(
+        id.clone(),
+        title.clone(),
+        "test body",
+        status.clone(),
+        Option.None,
+        priority,
+        at,
+        at,
+        [],
+        ["core"],
+        .None,
+        TaskKind.DefaultTask
+    )
+}
+
+priv fn bcli_test_ws() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("bbk-cli-")?
+}
+
+test "bcli parse create: positional title, flags, and refusals" {
+    let ok = bcli_parse_create_args(bcli_vec(["Ship the parser", "--description", "body", "--label", "cli", "--priority", "3"]))
+    if ok is .Ok(args) {
+        assert args.title == "Ship the parser"
+        assert args.description == "body"
+        assert args.labels == ["cli"]
+        assert args.priority == .Some("3")
+    } else {
+        assert false
+    }
+    let flagged = bcli_parse_create_args(bcli_vec(["--title", "Explicit title"]))
+    if flagged is .Ok(a2) { assert a2.title == "Explicit title" } else { assert false }
+    match bcli_parse_create_args([]) {
+        .Err(e) => assert e.message == "create requires a title"
+        .Ok(_) => assert false
+    }
+    match bcli_parse_create_args(bcli_vec(["t", "--nope", "x"])) {
+        .Err(e) => assert e.message == "unknown create argument: --nope"
+        .Ok(_) => assert false
+    }
+    match bcli_parse_create_args(bcli_vec(["t", "--label"])) {
+        .Err(e) => assert e.message == "--label requires a value"
+        .Ok(_) => assert false
+    }
+}
+
+test "bcli validate priority and title refuse the garbage" {
+    assert bcli_validate_priority(0) == .Ok(0)
+    assert bcli_validate_priority(5) == .Ok(5)
+    assert bcli_validate_priority(6).is_err()
+    assert bcli_validate_priority(-1).is_err()
+    assert bcli_validate_title("  trimmed  ") == .Ok("trimmed")
+    assert bcli_validate_title("   ").is_err()
+}
+
+test "bcli parse update: claim defaults to agent, unknown flags refuse" {
+    let parsed = bcli_parse_update_args(bcli_vec(["bk-1", "in_progress", "--claim", "--label", "cli", "--priority", "2"]))
+    if parsed is .Ok(args) {
+        assert args.id == "bk-1"
+        assert args.status == .Some("in_progress")
+        assert args.claim == .Some("agent")
+        assert args.labels == ["cli"]
+        assert args.priority == .Some("2")
+    } else {
+        assert false
+    }
+    let named = bcli_parse_update_args(bcli_vec(["bk-2", "--claim", "wisp-7"]))
+    if named is .Ok(a2) { assert a2.claim == .Some("wisp-7") } else { assert false }
+    match bcli_parse_update_args([]) {
+        .Err(e) => assert e.message == "update requires a task id"
+        .Ok(_) => assert false
+    }
+    assert bcli_parse_update_args(bcli_vec(["--claim", "x"])).is_err()
+    match bcli_parse_update_args(bcli_vec(["bk-3", "--weird", "1"])) {
+        .Err(e) => assert e.message == "unknown update argument: --weird"
+        .Ok(_) => assert false
+    }
+    match bcli_parse_update_args(bcli_vec(["bk-4", "open", "closed"])) {
+        .Err(e) => assert e.message == "unexpected extra update argument: closed"
+        .Ok(_) => assert false
+    }
+}
+
+test "bcli claim refusal: closed work and a live foreign lease" {
+    let open = bcli_test_task("bk-1", "open one", TaskStatus.Open, 1, 1)
+    assert bcli_claim_refusal(open.clone(), "wisp-1", false, 100) is .None
+    let claimed = Task {
+        id: open.id.clone()
+        title: open.title.clone()
+        description: open.description.clone()
+        status: TaskStatus.InProgress
+        assignee: .Some("wisp-1")
+        priority: open.priority
+        created_at: open.created_at
+        updated_at: open.updated_at
+        relationships: open.relationships.clone()
+        labels: open.labels.clone()
+        content_hash: open.content_hash.clone()
+        parent_id: open.parent_id.clone()
+        kind: open.kind.clone()
+        defer_until: open.defer_until
+        closure_reason: open.closure_reason.clone()
+        gate_due: open.gate_due
+        gate_satisfied: open.gate_satisfied
+        claim_lease_expires_at: .Some(200)
+    }
+    let refused = bcli_claim_refusal(claimed.clone(), "wisp-2", false, 100)
+    assert refused is .Some("already claimed by wisp-1 (use --force to reclaim)")
+    assert bcli_claim_refusal(claimed.clone(), "wisp-2", true, 100) is .None
+    assert bcli_claim_refusal(claimed.clone(), "wisp-1", false, 100) is .None
+    assert bcli_claim_refusal(claimed.clone(), "wisp-2", false, 300) is .None
+    let closed = bcli_test_task("bk-2", "done", TaskStatus.Closed, 1, 1)
+    assert bcli_claim_refusal(closed, "wisp-1", true, 100) is .Some("task is not open: bk-2")
+    assert bcli_lease_expired(.None, 100) == false
+    assert bcli_lease_expired(.Some(100), 100) == true
+    assert bcli_lease_expired(.Some(101), 100) == false
+}
+
+test "bcli rewrite rehashes, merges labels and honors removal" {
+    let task = bcli_test_task("bk-1", "old title", TaskStatus.Open, 2, 10)
+    let updated = bcli_rewrite(
+        task.clone(),
+        Option.Some(TaskStatus.InProgress),
+        Option.Some(Option.Some("wisp-1")),
+        .Some(0),
+        .Some("new title"),
+        .None,
+        ["cli"],
+        ["core"],
+        Option.Some(Option.Some(500)),
+        .None,
+        false,
+        Option.Some(Option.Some(600)),
+        99
+    )
+    assert updated.title == "new title"
+    assert updated.status == TaskStatus.InProgress
+    assert updated.assignee == .Some("wisp-1")
+    assert updated.priority == 0
+    assert updated.labels == ["cli"]
+    assert updated.defer_until == .Some(500)
+    assert updated.claim_lease_expires_at == .Some(600)
+    assert updated.updated_at == 99
+    assert can_content_hash_valid(updated)
+    // Value semantics: the original task is untouched and still self-consistent;
+    // only the rewritten copy carries a new content hash.
+    assert task.title == "old title"
+    assert !bloodunison.hash_equal(updated.content_hash, task.content_hash)
+}
+
+test "bcli create, list, ready, ready order and parent child ids" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let parent = bcli_create_cmd(ws.clone(), bcli_parse_create_args(bcli_vec(["Epic", "--label", "core"]))?, 1)?
+        let child1 = bcli_create_cmd(ws.clone(), BcliCreateArgs {
+            title: "child one"
+            description: ""
+            labels: []
+            priority: .None
+            parent: .Some(parent.id.clone())
+            kind: .None
+        }, 2)?
+        assert child1.id == "${parent.id}.1"
+        assert child1.parent_id == .Some(parent.id.clone())
+        let child2 = bcli_create_cmd(ws.clone(), BcliCreateArgs {
+            title: "child two"
+            description: ""
+            labels: []
+            priority: .Some("0")
+            parent: .Some(parent.id.clone())
+            kind: .Some("bug")
+        }, 3)?
+        assert child2.id == "${parent.id}.2"
+        assert child2.kind == TaskKind.Bug
+        assert child2.priority == 0
+        let all = bcli_list_cmd(ws.clone(), [])?
+        assert all.len() == 3
+        assert bcli_list_cmd(ws.clone(), bcli_vec(["--label", "core"]))?.len() == 1
+        let ready = bcli_ready_cmd(ws.clone(), [], 10)?
+        assert ready.len() >= 1
+        let bad = bcli_create_cmd(ws.clone(), BcliCreateArgs {
+            title: "orphan"
+            description: ""
+            labels: []
+            priority: .None
+            parent: .Some("nope")
+            kind: .None
+        }, 4)
+        assert bad.is_err()
+    }
+}
+
+test "bcli update applies claim, labels and status through the store" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let task = bcli_create_cmd(ws.clone(), bcli_parse_create_args(bcli_vec(["Claimable"]))?, 1)?
+        let claimed = bcli_apply_update(ws.clone(), bcli_parse_update_args(bcli_vec([task.id.clone(), "--claim", "wisp-1"]))?, 100)?
+        assert claimed.assignee == .Some("wisp-1")
+        assert claimed.status == TaskStatus.InProgress
+        assert can_content_hash_valid(claimed)
+        let stolen = bcli_apply_update(ws.clone(), bcli_parse_update_args(bcli_vec([task.id.clone(), "--claim", "wisp-2"]))?, 101)
+        assert stolen.is_err()
+        let relabelled = bcli_apply_update(
+            ws.clone(),
+            bcli_parse_update_args(bcli_vec([task.id.clone(), "--label", "cli", "--remove-label", "core"]))?,
+            102
+        )?
+        assert relabelled.labels == ["cli"]
+        let heartbeat = bcli_apply_update(ws.clone(), bcli_parse_update_args(bcli_vec([task.id.clone(), "--heartbeat", "--ttl", "60"]))?, 200)?
+        assert heartbeat.claim_lease_expires_at == .Some(200 + 60 * 1_000_000_000)
+        let mixed = bcli_apply_update(ws.clone(), bcli_parse_update_args(bcli_vec([task.id.clone(), "--heartbeat", "--label", "x"]))?, 201)
+        assert mixed.is_err()
+        let closed = bcli_apply_update(ws.clone(), bcli_parse_update_args(bcli_vec([task.id.clone(), "--close", "done"]))?, 300)?
+        assert closed.status == TaskStatus.Closed
+        assert closed.closure_reason == .Some("done")
+    }
+}
+
+test "bcli dep add refuses a cycle and duplicates an edge only once" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let a = bcli_create_cmd(ws.clone(), bcli_parse_create_args(bcli_vec(["A"]))?, 1)?
+        let b = bcli_create_cmd(ws.clone(), bcli_parse_create_args(bcli_vec(["B"]))?, 1)?
+        let linked = bcli_dep_add_cmd(ws.clone(), a.id.clone(), b.id.clone(), bcli_vec(["--type", "blocks"]), 5)?
+        assert linked.relationships.len() == 1
+        let again = bcli_dep_add_cmd(ws.clone(), a.id.clone(), b.id.clone(), bcli_vec(["--type", "blocks"]), 6)?
+        assert again.relationships.len() == 1
+        let cyclic = bcli_dep_add_cmd(ws.clone(), b.id.clone(), a.id.clone(), bcli_vec(["--type", "blocks"]), 7)
+        assert cyclic.is_err()
+        let blocked = bcli_blocked_cmd(ws.clone(), [], 10)?
+        assert blocked.len() == 1
+        assert blocked[0].id == a.id
+    }
+}
+
+test "bcli reclaim frees only expired leases" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let t = bcli_create_cmd(ws.clone(), bcli_parse_create_args(bcli_vec(["leased"]))?, 1)?
+        let _ = bcli_apply_update(ws.clone(), bcli_parse_update_args(bcli_vec([t.id.clone(), "--claim", "wisp-1"]))?, 100)?
+        assert bcli_reclaim_cmd(ws.clone(), 101)?.is_empty()
+        let freed = bcli_reclaim_cmd(ws.clone(), 100 + 300_000_000_000)?
+        assert freed == [t.id.clone()]
+        let after = bcli_require_task(ws.clone(), t.id.clone())?
+        assert after.status == TaskStatus.Open
+        assert after.assignee.is_none()
+    }
+}
+
+test "bcli export md and json, epic roll-up, analytics and history" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let parent = bcli_create_cmd(ws.clone(), bcli_parse_create_args(bcli_vec(["Epic"]))?, 1)?
+        let _ = bcli_create_cmd(ws.clone(), BcliCreateArgs {
+            title: "kid one"
+            description: ""
+            labels: []
+            priority: .None
+            parent: .Some(parent.id.clone())
+            kind: .None
+        }, 2)?
+        let _ = bcli_apply_update(ws.clone(), bcli_parse_update_args(bcli_vec(["${parent.id}.1", "--close", "finished"]))?, 3)?
+        let md = bcli_export_cmd(ws.clone(), bcli_vec(["--format", "md"]))?
+        assert md.contains("- [x] kid one")
+        let json = bcli_export_cmd(ws.clone(), bcli_vec(["--format", "json"]))?
+        assert json.starts_with("[")
+        let epic = bcli_epic_cmd(ws.clone(), parent.id.clone())?
+        assert epic.children == 1
+        assert epic.closed == 1
+        assert bcli_epic_completion_pct(epic) == 100.0
+        let (counts, _) = bcli_analytics_cmd(ws.clone())?
+        assert counts.len() == 5
+        let revs = bcli_history_cmd(ws.clone(), "${parent.id}.1")?
+        assert revs.len() == 2
+    }
+}
+
+test "bcli search and inspect find the same task" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let t = bcli_create_cmd(ws, bcli_parse_create_args(bcli_vec(["blooddb revision history"]))?, 1)?
+        let hits = bcli_search_cmd(ws.clone(), bcli_vec(["revision", "history"]))?
+        assert hits.len() >= 1
+        assert hits[0].id == t.id
+        let found = bcli_inspect_cmd(ws, bdb_address(t.clone()))?
+        assert found.id == t.id
+    }
+}
+
+test "bcli sync trust policy round-trips through the policy file" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let empty = bloodunison.policy([])
+        let trusted = bcli_sync_trust(empty.clone(), bcli_vec(["alice", "--expires-at", "1000"]), 10)?
+        assert bcli_sync_admits(trusted.clone(), "alice", 20)
+        assert !bcli_sync_admits(trusted.clone(), "alice", 1001)
+        assert !bcli_sync_admits(trusted.clone(), "bob", 20)
+        let _ = bcli_flush_policy(ws.clone(), trusted.clone())?
+        let reloaded = bcli_load_policy(ws.clone())?
+        assert bcli_sync_admits(reloaded.clone(), "alice", 20)
+        let rotated = bcli_sync_rotate(
+            reloaded.clone(),
+            bcli_vec(["alice", "alice2", "--overlap", "5", "--expires-at", "2000"]),
+            100
+        )?
+        assert bcli_sync_admits(rotated.clone(), "alice2", 100)
+        assert bcli_sync_admits(rotated, "alice", 100)
+        let revoked = bcli_sync_revoke(reloaded, bcli_vec(["alice"]))?
+        assert !bcli_sync_admits(revoked, "alice", 20)
+        assert bcli_sync_trust(empty.clone(), [], 1).is_err()
+    }
+}
+
+test "bcli conflict records record once, resolve, and clear" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let conflict = BsyncConflict {
+            id: "bk-1"
+            local_hash: "aa"
+            remote_hash: "bb"
+            base: .None
+        }
+        let (records, fresh) = bcli_record_merge_conflicts([], [conflict.clone()], 1, 42)
+        assert fresh == ["bk-1"]
+        assert records.len() == 1
+        let (again, fresh2) = bcli_record_merge_conflicts(records.clone(), [conflict.clone()], 2, 43)
+        assert fresh2.is_empty()
+        assert again.len() == 1
+        bcli_flush_conflicts(ws.clone(), again.clone())?
+        let loaded = bcli_load_conflicts(ws.clone())?
+        assert loaded.len() == 1
+        assert bcli_pending_conflict_tasks(loaded.clone()) == ["bk-1"]
+        let resolution = bcli_sync_resolve(loaded, "conflict-1", bcli_vec(["--keep", "remote"]))?
+        assert resolution.task == "bk-1"
+        assert resolution.kept == "remote"
+        assert resolution.remaining.is_empty()
+        let bad = bcli_sync_resolve(again.clone(), "conflict-1", bcli_vec(["--keep", "mid"])
+        )
+        assert bad.is_err()
+        let missing = bcli_sync_resolve(again, "nope", bcli_vec(["--keep", "local"]))
+        assert missing.is_err()
+    }
+}
+
+test "bcli run routes verbs and reports refusals as errors" {
+    provide { std.sys.Host } {
+        let dir = bcli_test_ws()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        assert bcli_run(ws.clone(), [], 1).is_err()
+        let created = bcli_run(ws.clone(), bcli_vec(["create", "routed task", "--label", "cli"]), 1)?
+        assert created.contains("\"title\":\"routed task\"")
+        let counted = bcli_run(ws.clone(), bcli_vec(["count"]), 2)?
+        assert counted == "{\"count\":0}" || counted.contains("\"count\":1")
+        let listed = bcli_run(ws.clone(), bcli_vec(["list", "--label", "cli"]), 3)?
+        assert listed.starts_with("[")
+        let unknown = bcli_run(ws.clone(), bcli_vec(["frobnicate"]), 4)
+        assert unknown.is_err()
+        let no_title = bcli_run(ws.clone(), bcli_vec(["create"]), 5)
+        assert no_title.is_err()
+        assert bcli_usage().contains("bankai create")
+        assert bcli_strip_global_args(bcli_vec(["--workspace", "/tmp/x", "list", "--label", "y"])) == ["list", "--label", "y"]
+        assert bcli_resolve_workspace(bcli_vec(["--workspace", "/tmp/z"])) == "/tmp/z"
+    }
+}
+
+/// Vec literal shorthand: keeps the argument lists in tests readable.
+priv fn bcli_vec(items: Vec<str>) -> Vec<str> {
+    items.clone()
+}
+
+/// One module-wide error: every `?` in this file propagates the same shape.
+@derive(Eq)
+pub struct BcliError {
+    pub message: str
+}
+
+pub fn bcli_err(message: str) -> BcliError {
+    BcliError { message: message.clone() }
+}

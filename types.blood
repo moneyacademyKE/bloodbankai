@@ -1,0 +1,143 @@
+namespace bloodbankai
+
+// Core Bankai domain types ported from `bankai/src/bankai/types.gleam`.
+//
+// `content_hash` uses `bloodunison.Hash` (SHA-256) directly — one canonical
+// identity type shared across BloodBankai and BloodUnison.
+
+@derive(Eq)
+pub enum TaskKind {
+    DefaultTask
+    Bug
+    Feature
+    Epic
+    Decision
+    Chore
+    Gate
+    Wisp
+}
+
+@derive(Eq)
+pub enum TaskStatus {
+    Open
+    InProgress
+    Blocked
+    Completed
+    Closed
+}
+
+@derive(Eq)
+pub enum RelationType {
+    Blocks
+    RelatesTo
+    Duplicates
+    Supersedes
+    RepliesTo
+    ParentChild
+    WaitsFor
+    DiscoveredFrom
+    Tracks
+    CausedBy
+    Validates
+    ConditionalBlocks
+}
+
+/// A single directed edge from the owning task to `target_id`.
+@derive(Eq)
+pub struct Relationship {
+    pub target_id: str
+    pub relation: RelationType
+}
+
+/// A content-addressed task in the dependency graph.
+/// `content_hash` is the SHA-256 of the task's canonical byte encoding
+/// (excluding `content_hash` itself). Mutations recompute it; `id` stays stable.
+@derive(Eq)
+pub struct Task {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub status: TaskStatus
+    pub assignee: Option<str>
+    pub priority: i64
+    pub created_at: i64
+    pub updated_at: i64
+    pub relationships: Vec<Relationship>
+    pub labels: Vec<str>
+    pub content_hash: bloodunison.Hash
+    pub parent_id: Option<str>
+    pub kind: TaskKind
+    pub defer_until: Option<i64>
+    pub closure_reason: Option<str>
+    pub gate_due: Option<i64>
+    pub gate_satisfied: bool
+    pub claim_lease_expires_at: Option<i64>
+}
+
+pub fn task_status_name(s: TaskStatus) -> str {
+    match s {
+        TaskStatus.Open => "open"
+        TaskStatus.InProgress => "in_progress"
+        TaskStatus.Blocked => "blocked"
+        TaskStatus.Completed => "completed"
+        TaskStatus.Closed => "closed"
+    }
+}
+
+pub fn task_kind_name(k: TaskKind) -> str {
+    match k {
+        TaskKind.DefaultTask => "task"
+        TaskKind.Bug => "bug"
+        TaskKind.Feature => "feature"
+        TaskKind.Epic => "epic"
+        TaskKind.Decision => "decision"
+        TaskKind.Chore => "chore"
+        TaskKind.Gate => "gate"
+        TaskKind.Wisp => "wisp"
+    }
+}
+
+pub fn relation_type_name(r: RelationType) -> str {
+    match r {
+        RelationType.Blocks => "blocks"
+        RelationType.RelatesTo => "relates_to"
+        RelationType.Duplicates => "duplicates"
+        RelationType.Supersedes => "supersedes"
+        RelationType.RepliesTo => "replies_to"
+        RelationType.ParentChild => "parent_child"
+        RelationType.WaitsFor => "waits_for"
+        RelationType.DiscoveredFrom => "discovered_from"
+        RelationType.Tracks => "tracks"
+        RelationType.CausedBy => "caused_by"
+        RelationType.Validates => "validates"
+        RelationType.ConditionalBlocks => "conditional_blocks"
+    }
+}
+
+test "bloodbankai types wire bloodunison.Hash cleanly" {
+    let h = bloodunison.hash_str("bankai-seed")
+    let t = Task {
+        id: "bk-0001"
+        title: "Boot bloodbankai"
+        description: "Verify bloodunison + blooddb deps"
+        status: TaskStatus.Open
+        assignee: .None
+        priority: 2
+        created_at: 100
+        updated_at: 100
+        relationships: []
+        labels: ["core"]
+        content_hash: h.clone()
+        parent_id: .None
+        kind: TaskKind.Feature
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    }
+    assert bloodunison.hash_equal(t.content_hash, h)
+    assert task_status_name(t.status) == "open"
+    assert task_kind_name(t.kind) == "feature"
+    assert relation_type_name(RelationType.Blocks) == "blocks"
+}

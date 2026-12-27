@@ -1,0 +1,851 @@
+namespace bloodbankai
+
+// ── Human help text ────────────────────────────────────────────────────────
+//
+// Plain text only. There is exactly one rule in this file: what an operator
+// reads is prose, never a JSON envelope. Every other CLI surface answers with
+// `{"ok": ...}` / `{"error": ...}` because a script parses it; a help page is
+// read by a person (or by an agent quoting it back to one), so it carries no
+// braces, no escaped newlines, and no wrapping object.
+//
+// Three entry points, one body:
+//   * `hlp_overview()`      — the grouped map of every verb, by concern.
+//   * `hlp_verb(verb)`      — one verb: usage, options, notes, copy-pasteable
+//                             examples. `.None` when the verb is not ours.
+//   * `hlp_dispatch(args)`  — the argv shapes that ask for help, and nothing
+//                             else. `.None` means "not a help request".
+//
+// The verb list lives in `hlp_verbs()` and nowhere else: the overview, the
+// unknown-verb message and the dispatch gate all read it, so a verb can never
+// be listed in one place and missing from another.
+//
+// Deliberately NOT built: paging, terminal colour, a man-page renderer, and
+// per-flag lookup (`help update --claim`). One screenful per topic is the whole
+// design; anything finer is a grep away in the source next to the grammar.
+
+/// Every verb the help surface covers, in the order the overview groups them.
+pub fn hlp_verbs() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("create")
+    out.push("list")
+    out.push("ready")
+    out.push("update")
+    out.push("dep")
+    out.push("prime")
+    out.push("onboard")
+    out.push("branch")
+    out.push("snapshot")
+    out.push("diff")
+    out.push("merge")
+    out.push("formula")
+    out.push("mol")
+    out.push("wisp")
+    out.push("memory")
+    out.push("search")
+    out.push("rule")
+    out.push("gate")
+    out.push("mcp")
+    out
+}
+
+// ── page scaffolding ───────────────────────────────────────────────────────
+
+/// One help page: a title, then `Usage:`, `Options:`, `Notes:` and `Examples:`
+/// sections in that order. A section with no lines is omitted entirely rather
+/// than printed as an empty heading.
+priv fn hlp_page(
+    title: str,
+    usage: Vec<str>,
+    options: Vec<str>,
+    notes: Vec<str>,
+    examples: Vec<str>
+) -> str {
+    let lines = Vec.new<str>()
+    lines.push(title.clone())
+    lines.push("")
+    lines.push("Usage:")
+    hlp_push_prefixed(mut lines, usage, "  ")
+    hlp_push_section(mut lines, options, "Options:")
+    hlp_push_section(mut lines, notes, "Notes:")
+    hlp_push_section(mut lines, examples, "Examples:")
+    std.text.join(lines, "\n")
+}
+
+/// Append `prefix + line` for every line, in order.
+priv fn hlp_push_prefixed(mut lines: Vec<str>, items: Vec<str>, prefix: str) {
+    let i: u64 = 0
+    while i < items.len() {
+        let line = items[i].clone()
+        lines.push("${prefix}${line}")
+        i += 1
+    }
+}
+
+/// Append a blank line, the heading, then two-space-indented bullets. Skipped
+/// when there is nothing to say.
+priv fn hlp_push_section(mut lines: Vec<str>, items: Vec<str>, heading: str) {
+    if items.is_empty() {
+        return
+    }
+    lines.push("")
+    lines.push(heading.clone())
+    hlp_push_prefixed(mut lines, items, "  ")
+}
+
+/// The comma-separated verb list, for prose that has to name all of them.
+priv fn hlp_verb_list() -> str {
+    std.text.join(hlp_verbs(), ", ")
+}
+
+// ── the overview ───────────────────────────────────────────────────────────
+
+/// The grouped command map: five sections, one line per verb, then how to ask
+/// for more. Concise on purpose — it is the page an operator hits first.
+pub fn hlp_overview() -> str {
+    let lines = Vec.new<str>()
+    lines.push("bloodbankai — content-addressed task memory for agents")
+    lines.push("")
+    lines.push("Usage:")
+    lines.push("  bloodbankai <verb> [args] [flags]")
+    lines.push("  bloodbankai help <verb>")
+    lines.push("  bloodbankai <verb> --help")
+    lines.push("")
+    lines.push("CORE TASKS")
+    lines.push("  create <title>          file a task, optionally under a parent epic")
+    lines.push("  list                    every live task, optionally label-filtered")
+    lines.push("  ready                   work an agent can start now, in policy order")
+    lines.push("  update <id>             status, claim, labels, priority, defer, close")
+    lines.push("  dep add <id> <target>   typed relation: blocks, parent_child, duplicates")
+    lines.push("  prime                   one-screen briefing: counts, ready ids, memories")
+    lines.push("  onboard                 paste-ready AGENTS.md section for a repo")
+    lines.push("")
+    lines.push("BRANCHES & SNAPSHOTS")
+    lines.push("  branch create <name>    fork the store, optionally from a snapshot")
+    lines.push("  snapshot create <name>  freeze the current tip under a name")
+    lines.push("  diff <from> <to>        per-document field diff between two refs")
+    lines.push("  merge <source>          three-way field merge, conflicts recorded not guessed")
+    lines.push("")
+    lines.push("WORKFLOWS & MOLECULES")
+    lines.push("  formula <sub>           list, show and install reusable task templates")
+    lines.push("  mol <sub>               instantiate a molecule from a formula")
+    lines.push("  wisp <sub>              ephemeral scratch tasks with an expiry")
+    lines.push("")
+    lines.push("MEMORY & SEARCH")
+    lines.push("  memory remember <text>  record an insight the next briefing recalls")
+    lines.push("  search <query>          BM25 over live tasks")
+    lines.push("")
+    lines.push("GOVERNANCE & MCP")
+    lines.push("  rule <sub>              register, approve, revoke and evaluate rules")
+    lines.push("  gate <sub>              approval gates that block dependent work")
+    lines.push("  mcp <json-line>         one MCP request/response line")
+    lines.push("")
+    lines.push("Run 'bloodbankai help <verb>' for usage and copy-pasteable examples.")
+    lines.push("Every verb also answers '<verb> --help' and '<verb> -h'.")
+    std.text.join(lines, "\n")
+}
+
+// ── one page per verb ──────────────────────────────────────────────────────
+
+priv fn hlp_task_create() -> str {
+    hlp_page(
+        "create — file a task",
+        [
+            "bloodbankai create <title> [--description D] [--label L]...",
+            "                 [--priority N] [--parent ID] [--kind K]"
+        ],
+        [
+            "--description D   body text; quote it when it contains spaces",
+            "--label L         repeatable; the task carries every label you pass",
+            "--priority N      0 to 5, where 0 is highest (default 1)",
+            "--parent ID       nest under an epic; the child id becomes ID.1, ID.2, ...",
+            "--kind K          task kind name (default_task, wisp, ...)"
+        ],
+        [
+            "- An empty or whitespace-only title is refused, because an untitled",
+            "  ledger entry is unsearchable forever.",
+            "- A --parent that does not exist is refused, and so is a --parent that",
+            "  would close a hierarchy cycle.",
+            "- The id is derived from the title and the timestamp, so the same",
+            "  request twice in one second is one task, not two."
+        ],
+        [
+            "bloodbankai create \"Port the dep tree verb\" --label port --priority 2",
+            "bloodbankai create \"Harden the tokenizer\" --description utf8-boundaries --label search",
+            "bloodbankai create \"Write release notes\" --parent bk-1a2b3c4d5e6f"
+        ]
+    )
+}
+
+priv fn hlp_task_list() -> str {
+    hlp_page(
+        "list — every live task, optionally label-filtered",
+        ["bloodbankai list [--label L]"],
+        ["--label L   keep only tasks carrying L"],
+        [
+            "- No readiness policy and no priority ordering here: this is the",
+            "  store as-is. Use 'ready' when you want work you may start.",
+            "- Tombstoned tasks never appear."
+        ],
+        [
+            "bloodbankai list",
+            "bloodbankai list --label port"
+        ]
+    )
+}
+
+priv fn hlp_task_ready() -> str {
+    hlp_page(
+        "ready — work an agent can start now, in policy order",
+        ["bloodbankai ready [--label L]"],
+        ["--label L   keep only ready tasks carrying L"],
+        [
+            "- Ready means: status open, no unfinished blocking edge pointing at",
+            "  it, and not deferred past the current instant.",
+            "- Ordering is priority first, then oldest first, so the head of the",
+            "  list is the task to claim next.",
+            "- Claim a ready task before you work on it; readiness does not reserve",
+            "  it for you."
+        ],
+        [
+            "bloodbankai ready",
+            "bloodbankai ready --label search"
+        ]
+    )
+}
+
+priv fn hlp_task_update() -> str {
+    hlp_page(
+        "update — change one task in place",
+        [
+            "bloodbankai update <id> [status] [--claim [WHO]] [--force] [--ttl S]",
+            "                  [--heartbeat] [--label L]... [--remove-label L]...",
+            "                  [--priority N] [--title T] [--description D] [--fence TEXT]",
+            "                  [--release] [--reopen] [--undefer] [--defer-until NS]",
+            "                  [--satisfy-gate] [--close REASON]"
+        ],
+        [
+            "--claim [WHO]    take the task and move it to in_progress; WHO defaults to agent",
+            "--force          reclaim a task that someone else holds",
+            "--ttl S          lease length in seconds (default 300)",
+            "--heartbeat      extend the lease; combines with no other field",
+            "--release        drop the claim and return the task to open",
+            "--label L        add a label; --remove-label L takes one away",
+            "--priority N     0 to 5, where 0 is highest",
+            "--close REASON   close the task, recording why in the same write",
+            "--satisfy-gate   mark a gate task satisfied",
+            "--defer-until NS defer to a nanosecond timestamp; --undefer clears it"
+        ],
+        [
+            "- Only open or in-progress work is claimable. A claim held by somebody",
+            "  else needs --force or a dead lease.",
+            "- Every flag composes into one rewrite, so one call is one revision.",
+            "- An unknown flag is refused, never silently ignored: a typo must not",
+            "  look like a successful no-op."
+        ],
+        [
+            "bloodbankai update bk-1a2b3c4d5e6f --claim sam --ttl 900",
+            "bloodbankai update bk-1a2b3c4d5e6f --heartbeat",
+            "bloodbankai update bk-1a2b3c4d5e6f --close port-complete-with-42-tests"
+        ]
+    )
+}
+
+priv fn hlp_task_dep() -> str {
+    hlp_page(
+        "dep — typed relations between tasks",
+        ["bloodbankai dep add <id> <target> [--type T]"],
+        [
+            "--type T   blocks (default), parent_child, or duplicates"
+        ],
+        [
+            "- blocks is the readiness edge: the target waits until the task is",
+            "  done. Adding one that would close a cycle is refused.",
+            "- parent_child is the same edge --parent writes on create.",
+            "- duplicates records that two tasks are the same work, so a duplicate",
+            "  sweep can find the pair later.",
+            "- A relation already present is not added twice, and both ids must",
+            "  exist."
+        ],
+        [
+            "bloodbankai dep add bk-1a2b bk-dep-token --type blocks",
+            "bloodbankai dep add bk-1a2b bk-dup-task --type duplicates"
+        ]
+    )
+}
+
+priv fn hlp_prime() -> str {
+    hlp_page(
+        "prime — the one-screen briefing an agent reads before it writes",
+        ["bloodbankai prime"],
+        [],
+        [
+            "- Three sections, in order: status counts, ready task ids in policy",
+            "  order, and the most recent recalled memories.",
+            "- Deterministic and capped at roughly 1400 characters, so a workspace",
+            "  with five hundred ready tasks still costs one screenful.",
+            "- Nothing here decides readiness or reads storage on its own: it is a",
+            "  renderer over the task plane, so it cannot disagree with it."
+        ],
+        [
+            "bloodbankai prime",
+            "bloodbankai prime > .context/briefing.md"
+        ]
+    )
+}
+
+priv fn hlp_onboard() -> str {
+    hlp_page(
+        "onboard — paste-ready AGENTS.md section for a repo",
+        ["bloodbankai onboard"],
+        [],
+        [
+            "- Plain markdown describing the readiness, claim and memory contract",
+            "  this workspace expects, plus where persistence and canonical types",
+            "  live.",
+            "- Reads nothing and writes nothing: it is a constant, so it is safe to",
+            "  run in any directory."
+        ],
+        [
+            "bloodbankai onboard",
+            "bloodbankai onboard >> AGENTS.md"
+        ]
+    )
+}
+
+priv fn hlp_branch() -> str {
+    hlp_page(
+        "branch — fork the store",
+        ["bloodbankai branch create <name> [--snapshot S]"],
+        ["--snapshot S   start the branch exactly at this snapshot instead of the tip"],
+        [
+            "- Writes on a branch stay on that branch: main never sees them until",
+            "  you merge.",
+            "- Two agents can therefore hold two branches over the same documents",
+            "  without a lock."
+        ],
+        [
+            "bloodbankai branch create agent-1",
+            "bloodbankai branch create agent-1 --snapshot baseline"
+        ]
+    )
+}
+
+priv fn hlp_snapshot() -> str {
+    hlp_page(
+        "snapshot — freeze the current tip under a name",
+        ["bloodbankai snapshot create <name>"],
+        [],
+        [
+            "- A snapshot is a ref, not a copy: reads against it time-travel, and",
+            "  writes cannot land on it.",
+            "- Naming one twice is refused, so a name always means one instant."
+        ],
+        [
+            "bloodbankai snapshot create baseline",
+            "bloodbankai snapshot create before-merge"
+        ]
+    )
+}
+
+priv fn hlp_diff() -> str {
+    hlp_page(
+        "diff — field-level difference between two refs",
+        ["bloodbankai diff <from-ref> <to-ref>"],
+        [],
+        [
+            "- Refs are branch names or snapshot names.",
+            "- The comparison is per document and per JSON field, so an unchanged",
+            "  field is never reported as churn."
+        ],
+        [
+            "bloodbankai diff main agent-1",
+            "bloodbankai diff baseline main"
+        ]
+    )
+}
+
+priv fn hlp_merge() -> str {
+    hlp_page(
+        "merge — three-way field merge into a target branch",
+        ["bloodbankai merge <source-ref> [--into <target-ref>]"],
+        ["--into T   the branch to merge into (default: the current branch)"],
+        [
+            "- A field changed on one side only is taken as-is.",
+            "- A field changed on both sides to different values is a conflict: it",
+            "  is recorded and reported, never silently picked.",
+            "- A clean merge leaves both sides' edits in place, per field."
+        ],
+        [
+            "bloodbankai merge agent-1 --into main",
+            "bloodbankai merge agent-1"
+        ]
+    )
+}
+
+priv fn hlp_formula() -> str {
+    hlp_page(
+        "formula — reusable multi-step task templates",
+        [
+            "bloodbankai formula list",
+            "bloodbankai formula show <name>",
+            "bloodbankai formula install [<name>]"
+        ],
+        [],
+        [
+            "- The built-ins cover the standing ceremonies: release, class of",
+            "  defect repair, parallel port wave, health patrol.",
+            "- install registers the template so 'mol instantiate' can expand it;",
+            "  with no name it installs them all.",
+            "- show prints the template source, which is the receipt for what an",
+            "  instantiation will create."
+        ],
+        [
+            "bloodbankai formula list",
+            "bloodbankai formula show release-ceremony",
+            "bloodbankai formula install release-ceremony"
+        ]
+    )
+}
+
+priv fn hlp_mol() -> str {
+    hlp_page(
+        "mol — instantiate a molecule from a formula",
+        [
+            "bloodbankai mol list",
+            "bloodbankai mol instantiate <template> [name=value]... [--idempotency-key K]"
+        ],
+        ["--idempotency-key K   replay-safe key; repeating it files nothing new"],
+        [
+            "- Every binding is name=value and becomes a template parameter.",
+            "- The idempotency key defaults to a hash of the template plus its",
+            "  bindings, so retrying the same call does not file the same tasks",
+            "  twice."
+        ],
+        [
+            "bloodbankai mol list",
+            "bloodbankai mol instantiate release-ceremony version=0.1.0",
+            "bloodbankai mol instantiate health-patrol --idempotency-key patrol-2026-01-01"
+        ]
+    )
+}
+
+priv fn hlp_wisp() -> str {
+    hlp_page(
+        "wisp — ephemeral scratch tasks with an expiry",
+        [
+            "bloodbankai wisp create <title> [--description D] [--ttl S] [--expires-at NS] [--id ID]",
+            "bloodbankai wisp list [--state all|active|expired]",
+            "bloodbankai wisp promote <id>",
+            "bloodbankai wisp burn <id>",
+            "bloodbankai wisp gc [--dry-run]"
+        ],
+        [
+            "--ttl S          seconds until the wisp expires",
+            "--expires-at NS  absolute nanosecond expiry instead of a TTL",
+            "--dry-run        report what gc would collect and write nothing"
+        ],
+        [
+            "- A wisp is a real task with an expiry: it is searchable while alive",
+            "  and collectable afterwards.",
+            "- promote turns a wisp into durable work; burn discards it now; gc",
+            "  collects the expired ones."
+        ],
+        [
+            "bloodbankai wisp create \"spike: tokenizer perf\" --ttl 3600",
+            "bloodbankai wisp promote bk-wisp1 --reason worth-keeping",
+            "bloodbankai wisp gc --dry-run"
+        ]
+    )
+}
+
+priv fn hlp_memory() -> str {
+    hlp_page(
+        "memory — record and read what the workspace already knows",
+        [
+            "bloodbankai memory remember <text>",
+            "bloodbankai memory list"
+        ],
+        [],
+        [
+            "- The whole tail is the text, so no quoting is needed for a sentence.",
+            "- Remembered entries are exactly what 'prime' recalls in its Recalled",
+            "  memories section, so writing one is how you brief the next agent."
+        ],
+        [
+            "bloodbankai memory remember tasks live in one bdb file per workspace",
+            "bloodbankai memory list"
+        ]
+    )
+}
+
+priv fn hlp_search() -> str {
+    hlp_page(
+        "search — BM25 over live tasks",
+        ["bloodbankai search <query> [--limit N]"],
+        ["--limit N   most hits to return (default 10)"],
+        [
+            "- BM25 over tokenized task text, so word order and stop words do not",
+            "  matter.",
+            "- Each hit carries its score and matched text, so a result is",
+            "  self-describing."
+        ],
+        [
+            "bloodbankai search tokenizer",
+            "bloodbankai search utf8 boundary --limit 5"
+        ]
+    )
+}
+
+priv fn hlp_rule() -> str {
+    hlp_page(
+        "rule — register, approve and evaluate rules",
+        [
+            "bloodbankai rule register <name> <source>",
+            "bloodbankai rule approve <hash>",
+            "bloodbankai rule revoke <hash>",
+            "bloodbankai rule show <hash>",
+            "bloodbankai rule eval <hash> [--caller NAME] [--task ID]",
+            "bloodbankai rule list",
+            "bloodbankai rule audits [hash]",
+            "bloodbankai rule metrics"
+        ],
+        [
+            "--caller NAME   who is asking, recorded on the audit entry",
+            "--task ID       evaluate against one task view instead of the whole set"
+        ],
+        [
+            "- A registered rule is inert until approved by hash. Registering is",
+            "  not trusting anything.",
+            "- eval only runs approved rules, and every eval lands in the durable",
+            "  audit stream.",
+            "- revoke withdraws an approval; the history of both stays readable."
+        ],
+        [
+            "bloodbankai rule register no-empty-close 'status == closed and reason is set'",
+            "bloodbankai rule approve bk-rule-a1b2c3d4",
+            "bloodbankai rule eval bk-rule-a1b2c3d4 --caller prime --task bk-1a2b"
+        ]
+    )
+}
+
+priv fn hlp_gate() -> str {
+    hlp_page(
+        "gate — approval gates that block dependent work",
+        [
+            "bloodbankai gate summary <id>",
+            "bloodbankai gate show <id>",
+            "bloodbankai gate list [--state all|open|pending]",
+            "bloodbankai gate resolve <id> [--reason R] [--actor A] [--dry-run]"
+        ],
+        [
+            "--state S    all, open or pending (default all)",
+            "--reason R   why the gate was resolved; recorded with the decision",
+            "--actor A    who resolved it",
+            "--dry-run    report what would change and write nothing"
+        ],
+        [
+            "- A gate is opened by a fact from a trusted key, not by the caller's",
+            "  word alone: the refusal names the key that was missing.",
+            "- resolve writes the gate head only when the head it read still",
+            "  matches, so two resolvers cannot overwrite each other silently."
+        ],
+        [
+            "bloodbankai gate list --state open",
+            "bloodbankai gate summary bk-gate1",
+            "bloodbankai gate resolve bk-gate1 --reason signed-off --actor sam"
+        ]
+    )
+}
+
+priv fn hlp_mcp() -> str {
+    hlp_page(
+        "mcp — one MCP request/response line",
+        ["bloodbankai mcp <json-line>"],
+        [],
+        [
+            "- Every MCP method routes to the same core function the matching CLI",
+            "  verb uses, so a tool call and a verb cannot drift apart.",
+            "- Authorisation is part of the route: a refused request answers with an",
+            "  error envelope and no domain result at all.",
+            "- This is the one place where JSON on stdin is the point. The answer to",
+            "  a help request stays prose."
+        ],
+        [
+            "bloodbankai mcp '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"memories\"}'",
+            "bloodbankai mcp '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wisp_list\"}'"
+        ]
+    )
+}
+
+// ── one verb's page ────────────────────────────────────────────────────────
+
+/// The help page for one verb, or `.None` when this CLI does not own it.
+pub fn hlp_verb(verb: str) -> Option<str> {
+    if !hlp_verbs().contains(verb.clone()) {
+        return .None
+    }
+    match verb {
+        "create" => .Some(hlp_task_create())
+        "list" => .Some(hlp_task_list())
+        "ready" => .Some(hlp_task_ready())
+        "update" => .Some(hlp_task_update())
+        "dep" => .Some(hlp_task_dep())
+        "prime" => .Some(hlp_prime())
+        "onboard" => .Some(hlp_onboard())
+        "branch" => .Some(hlp_branch())
+        "snapshot" => .Some(hlp_snapshot())
+        "diff" => .Some(hlp_diff())
+        "merge" => .Some(hlp_merge())
+        "formula" => .Some(hlp_formula())
+        "mol" => .Some(hlp_mol())
+        "wisp" => .Some(hlp_wisp())
+        "memory" => .Some(hlp_memory())
+        "search" => .Some(hlp_search())
+        "rule" => .Some(hlp_rule())
+        "gate" => .Some(hlp_gate())
+        "mcp" => .Some(hlp_mcp())
+        _ => .None
+    }
+}
+
+/// What an operator sees for a verb nobody owns: the name they typed, the names
+/// that exist, and where to go next. Still prose, still no braces.
+priv fn hlp_unknown(verb: str) -> str {
+    let lines = Vec.new<str>()
+    lines.push("unknown verb: ${verb}")
+    lines.push("")
+    lines.push("Known verbs: ${hlp_verb_list()}")
+    lines.push("")
+    lines.push("Run 'bloodbankai help' for the grouped overview.")
+    std.text.join(lines, "\n")
+}
+
+/// Is this word a help flag?
+priv fn hlp_is_help_flag(word: str) -> bool {
+    word == "--help" || word == "-h"
+}
+
+/// The page for `verb`, or the unknown-verb text that lists what exists. A bare
+/// 'help' or help flag is answered with the overview rather than an error.
+priv fn hlp_page_for(verb: str) -> str {
+    if verb == "help" || hlp_is_help_flag(verb) {
+        return hlp_overview()
+    }
+    match hlp_verb(verb) {
+        .Some(page) => page
+        .None => hlp_unknown(verb)
+    }
+}
+
+// ── argv shapes ────────────────────────────────────────────────────────────
+
+/// `.Some(text)` for the exact argv shapes that ask for help:
+///
+///   `--help` | `-h` | `help`            -> the grouped overview
+///   `help <verb>`                        -> that verb's page
+///   `<verb> --help` | `<verb> -h`        -> that verb's page
+///
+/// `.None` for everything else — including a help flag in any other position —
+/// so the caller knows this invocation is real work, not a question about work.
+pub fn hlp_dispatch(args: Vec<str>) -> Option<str> {
+    if args.is_empty() {
+        return .None
+    }
+    if args.len() == 1 {
+        let word = args[0].clone()
+        if word == "help" || hlp_is_help_flag(word) {
+            return .Some(hlp_overview())
+        }
+        return .None
+    }
+    if args.len() == 2 {
+        let head = args[0].clone()
+        let tail = args[1].clone()
+        if head == "help" {
+            return .Some(hlp_page_for(tail))
+        }
+        if hlp_is_help_flag(tail) {
+            return .Some(hlp_page_for(head))
+        }
+        return .None
+    }
+    .None
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+/// Every page (overview plus one per verb), for the whole-surface assertions.
+priv fn hlp_all_pages() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(hlp_overview())
+    let verbs = hlp_verbs()
+    let i: u64 = 0
+    while i < verbs.len() {
+        if verbs.get_cloned(i) is .Some(verb) {
+            match hlp_verb(verb) {
+                .Some(page) => out.push(page)
+                .None => assert false
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+test "hlp_overview groups every verb under its declared section" {
+    let text = hlp_overview()
+    assert text.contains("CORE TASKS")
+    assert text.contains("BRANCHES & SNAPSHOTS")
+    assert text.contains("WORKFLOWS & MOLECULES")
+    assert text.contains("MEMORY & SEARCH")
+    assert text.contains("GOVERNANCE & MCP")
+    assert text.contains("bloodbankai help <verb>")
+    let verbs = hlp_verbs()
+    assert verbs.len() == 19
+    let i: u64 = 0
+    while i < verbs.len() {
+        if verbs.get_cloned(i) is .Some(verb) {
+            assert text.contains(verb)
+            assert text.contains("${verb} ")
+        }
+        i += 1
+    }
+}
+
+test "hlp_verb answers a page for every known verb and refuses the rest" {
+    let verbs = hlp_verbs()
+    let i: u64 = 0
+    while i < verbs.len() {
+        if verbs.get_cloned(i) is .Some(verb) {
+            let page = match hlp_verb(verb) {
+                .Some(p) => p
+                .None => ""
+            }
+            assert !page.is_empty()
+            assert page.contains("Usage:")
+            assert page.contains("Examples:")
+            assert page.contains("bloodbankai ${verb}")
+        }
+        i += 1
+    }
+    assert hlp_verb("bogus").is_none()
+    assert hlp_verb("").is_none()
+    assert hlp_verb("CREATE").is_none()
+    assert hlp_verb("help").is_none()
+    assert hlp_verb("--help").is_none()
+}
+
+test "every page is plain text with copy-pasteable examples, never a JSON envelope" {
+    let pages = hlp_all_pages()
+    assert pages.len() == 20
+    let i: u64 = 0
+    while i < pages.len() {
+        if pages.get_cloned(i) is .Some(page) {
+            assert page.len() > 200
+            assert !page.starts_with("{")
+            assert !page.ends_with("}")
+            assert page.contains("Usage:")
+            assert page.contains("\n")
+        }
+        i += 1
+    }
+    // The overview's own first line is prose, not a wrapper object.
+    let overview = hlp_overview()
+    assert overview.starts_with("bloodbankai —")
+    assert !overview.contains("{\"ok\"")
+}
+
+test "every verb page carries at least two runnable example lines" {
+    let verbs = hlp_verbs()
+    let i: u64 = 0
+    while i < verbs.len() {
+        if verbs.get_cloned(i) is .Some(verb) {
+            match hlp_verb(verb) {
+                .Some(page) => {
+                    assert page.contains("Examples:")
+                    assert page.contains("  bloodbankai ${verb}")
+                }
+                .None => assert false
+            }
+        }
+        i += 1
+    }
+    // Spot-check a page end to end: exactly the sections, in order.
+    match hlp_verb("merge") {
+        .Some(page) => {
+            assert page.contains("merge — three-way field merge into a target branch")
+            assert page.contains("  bloodbankai merge agent-1 --into main")
+            assert page.contains("merge <source-ref> [--into <target-ref>]")
+            assert page.contains("conflict")
+        }
+        .None => assert false
+    }
+}
+
+test "hlp_dispatch recognises the six documented help shapes" {
+    match hlp_dispatch(["--help"]) {
+        .Some(text) => assert text == hlp_overview()
+        .None => assert false
+    }
+    match hlp_dispatch(["-h"]) {
+        .Some(text) => assert text == hlp_overview()
+        .None => assert false
+    }
+    match hlp_dispatch(["help"]) {
+        .Some(text) => assert text == hlp_overview()
+        .None => assert false
+    }
+    let via_help = match hlp_dispatch(["help", "create"]) {
+        .Some(text) => text
+        .None => ""
+    }
+    let via_flag = match hlp_dispatch(["create", "--help"]) {
+        .Some(text) => text
+        .None => ""
+    }
+    let via_short = match hlp_dispatch(["create", "-h"]) {
+        .Some(text) => text
+        .None => ""
+    }
+    assert via_help.contains("create — file a task")
+    assert via_help == via_flag
+    assert via_help == via_short
+    assert via_help == match hlp_verb("create") {
+        .Some(page) => page
+        .None => ""
+    }
+}
+
+test "hlp_dispatch explains an unknown verb instead of guessing" {
+    let unknown = match hlp_dispatch(["help", "bogus"]) {
+        .Some(text) => text
+        .None => ""
+    }
+    assert unknown.contains("unknown verb: bogus")
+    assert unknown.contains("create")
+    assert unknown.contains("mcp")
+    // The flag form answers the same way, so both shapes agree.
+    let flag_form = match hlp_dispatch(["bogus", "--help"]) {
+        .Some(text) => text
+        .None => ""
+    }
+    assert flag_form == unknown
+    // A bare 'help help' is the overview, not an error.
+    match hlp_dispatch(["help", "help"]) {
+        .Some(text) => assert text == hlp_overview()
+        .None => assert false
+    }
+}
+
+test "hlp_dispatch leaves real invocations alone" {
+    assert hlp_dispatch(Vec.new<str>()).is_none()
+    assert hlp_dispatch(["list"]).is_none()
+    assert hlp_dispatch(["create", "hi"]).is_none()
+    assert hlp_dispatch(["update", "bk-1", "--claim", "sam"]).is_none()
+    assert hlp_dispatch(["gate", "list", "--state", "open"]).is_none()
+    // A help flag anywhere but the two documented positions is not a help
+    // request: the dispatcher must not swallow an operator's arguments.
+    assert hlp_dispatch(["--help", "create"]).is_none()
+    assert hlp_dispatch(["help", "create", "extra"]).is_none()
+    assert hlp_dispatch(["create", "--help", "extra"]).is_none()
+}

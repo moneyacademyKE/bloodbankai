@@ -1,0 +1,857 @@
+namespace bloodbankai
+
+// Single-file `.bdb` persistence, content authority and revision history for
+// `Task` — the replacement for Bankai's Mnesia store and AaronDB projections
+// (`bankai/src/bankai/storage/store.gleam`, `storage/authority.gleam`,
+// `aarondb_bridge.gleam`, `vector_bridge.gleam`).
+//
+// One `.bdb` file is the whole database. A task is a JSON document under
+// `task/<id>`; every write appends an immutable revision, so revision history,
+// earlier-revision reads and key restore are properties of the file format
+// rather than of a second store. `meta/ids` names the live task ids, which is
+// how queries enumerate documents without reaching into BloodDB's private head
+// index.
+//
+// Authority: a task is admitted only when its `content_hash` equals the hash of
+// its own canonical bytes (`canonical.blood`), and the same check runs again on
+// decode — a hand-edited document cannot pass itself off as a task. The hash is
+// stored as hex and recomputed on read; a mismatch is `ERR_CORRUPT`.
+
+/// Document key prefix: a task lives at `task/<task.id>`.
+pub const bdb_task_prefix: str = "task/"
+
+/// Key of the live-id manifest document, `{"ids": [...]}`.
+pub const bdb_manifest: str = "meta/ids"
+
+/// Key of one task document.
+pub fn bdb_key(id: str) -> str {
+    "${bdb_task_prefix}${id}"
+}
+
+/// Stored shape of a task: enums as their stable names, the content hash as
+/// hex, relationships flattened. `types.Task` carries enums that are not
+/// JSON-derivable, so persistence goes through this mirror and nothing else.
+@derive(std.Json)
+pub struct bdb_RelDto {
+    pub target_id: str
+    pub relation: str
+}
+
+@derive(std.Json)
+pub struct bdb_TaskDto {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub status: str
+    pub assignee: Option<str>
+    pub priority: i64
+    pub created_at: i64
+    pub updated_at: i64
+    pub relationships: Vec<bdb_RelDto>
+    pub labels: Vec<str>
+    pub content_hash: str
+    pub parent_id: Option<str>
+    pub kind: str
+    pub defer_until: Option<i64>
+    pub closure_reason: Option<str>
+    pub gate_due: Option<i64>
+    pub gate_satisfied: bool
+    pub claim_lease_expires_at: Option<i64>
+}
+
+/// The live-id manifest. One small document per mutation keeps read-side
+/// queries O(documents) without a second index file.
+@derive(std.Json)
+pub struct bdb_Manifest {
+    pub ids: Vec<str>
+}
+
+// --- name <-> enum (persisted names come from types.blood) ---
+
+pub fn bdb_status_by_name(name: str) -> TaskStatus {
+    match name {
+        "in_progress" => TaskStatus.InProgress
+        "blocked" => TaskStatus.Blocked
+        "completed" => TaskStatus.Completed
+        "closed" => TaskStatus.Closed
+        _ => TaskStatus.Open
+    }
+}
+
+pub fn bdb_kind_by_name(name: str) -> TaskKind {
+    match name {
+        "bug" => TaskKind.Bug
+        "feature" => TaskKind.Feature
+        "epic" => TaskKind.Epic
+        "decision" => TaskKind.Decision
+        "chore" => TaskKind.Chore
+        "gate" => TaskKind.Gate
+        "wisp" => TaskKind.Wisp
+        _ => TaskKind.DefaultTask
+    }
+}
+
+pub fn bdb_relation_by_name(name: str) -> RelationType {
+    match name {
+        "blocks" => RelationType.Blocks
+        "duplicates" => RelationType.Duplicates
+        "supersedes" => RelationType.Supersedes
+        "replies_to" => RelationType.RepliesTo
+        "parent_child" => RelationType.ParentChild
+        "waits_for" => RelationType.WaitsFor
+        "discovered_from" => RelationType.DiscoveredFrom
+        "tracks" => RelationType.Tracks
+        "caused_by" => RelationType.CausedBy
+        "validates" => RelationType.Validates
+        "conditional_blocks" => RelationType.ConditionalBlocks
+        _ => RelationType.RelatesTo
+    }
+}
+
+// --- Task <-> document ---
+
+/// Project a task onto its stored document.
+pub fn bdb_task_to_dto(task: Task) -> bdb_TaskDto {
+    let rels = Vec.new<bdb_RelDto>()
+    let i: u64 = 0
+    while i < task.relationships.len() {
+        if task.relationships.get_view(i) is .Some(r) {
+            rels.push(bdb_RelDto {
+                target_id: r.target_id.clone()
+                relation: relation_type_name(r.relation.clone())
+            })
+        }
+        i += 1
+    }
+    bdb_TaskDto {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task_status_name(task.status.clone())
+        assignee: task.assignee.clone()
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: task.updated_at
+        relationships: rels
+        labels: task.labels.clone()
+        content_hash: bloodunison.hash_to_hex(task.content_hash)
+        parent_id: task.parent_id.clone()
+        kind: task_kind_name(task.kind.clone())
+        defer_until: task.defer_until
+        closure_reason: task.closure_reason.clone()
+        gate_due: task.gate_due
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: task.claim_lease_expires_at
+    }
+}
+
+/// Rebuild a task from its document. `content_hash` is derived, never trusted:
+/// it is recomputed from the canonical bytes of the decoded fields.
+pub fn bdb_dto_to_task(dto: bdb_TaskDto) -> Task {
+    let rels = Vec.new<Relationship>()
+    let i: u64 = 0
+    while i < dto.relationships.len() {
+        if dto.relationships.get_view(i) is .Some(r) {
+            rels.push(Relationship {
+                target_id: r.target_id.clone()
+                relation: bdb_relation_by_name(r.relation.clone())
+            })
+        }
+        i += 1
+    }
+    let draft = Task {
+        id: dto.id.clone()
+        title: dto.title.clone()
+        description: dto.description.clone()
+        status: bdb_status_by_name(dto.status.clone())
+        assignee: dto.assignee.clone()
+        priority: dto.priority
+        created_at: dto.created_at
+        updated_at: dto.updated_at
+        relationships: rels
+        labels: dto.labels.clone()
+        content_hash: can_empty_hash()
+        parent_id: dto.parent_id.clone()
+        kind: bdb_kind_by_name(dto.kind.clone())
+        defer_until: dto.defer_until
+        closure_reason: dto.closure_reason.clone()
+        gate_due: dto.gate_due
+        gate_satisfied: dto.gate_satisfied
+        claim_lease_expires_at: dto.claim_lease_expires_at
+    }
+    can_rehash(draft)
+}
+
+// --- store handle ---
+
+/// One open `.bdb` file: descriptor, verified head index, and one reusable
+/// encode buffer. Mutating helpers take the handle `mut` and lend `idx`/`buf`
+/// to BloodDB, so a burst of writes reuses one scan and one allocation.
+pub struct bdb_Store {
+    pub path: str
+    fd: std.os.Fd
+    idx: blooddb.Index
+    buf: std.bytes.Bytes
+}
+
+priv fn bdb_close_quiet_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => return }
+}
+
+/// Open — creating the file and its header when absent — one `.bdb` database.
+/// The whole log is verified on open (`scan`), so a corrupt tail is refused
+/// here instead of surfacing as a bad document later.
+pub fn bdb_open(path: str) -> bdb_Store
+    needs { std.sys.Fs } fails { std.sys.IoError, blooddb.Error } {
+    if !(std.sys.Fs.exists(path)?) {
+        blooddb.initialize(path, [0u8; 16], false)?
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    errdefer bdb_close_quiet_fd(fd)
+    let end = blooddb.lock_file(fd, true)?
+    let seed = std.crypto.SipKey.from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let idx = blooddb.scan(fd, end, seed, blooddb.OpenOptions { durable: false, recovery: false })?
+    bdb_Store {
+        path: path.clone()
+        fd: fd
+        idx: idx
+        buf: std.bytes.Bytes.with_capacity(4096)
+    }
+}
+
+/// Release the descriptor. Unwritten state does not exist: every mutation was
+/// appended and synced by BloodDB before this returns.
+pub fn bdb_close(move s: bdb_Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(move s.fd)?
+}
+
+/// Close while a failure is already leaving. Nothing is unwritten: BloodDB
+/// appended every mutation before this returned, so a close error here has no
+/// state to lose and must not mask the original failure.
+pub fn bdb_close_quiet(move s: bdb_Store) needs { std.sys.Fs } {
+    bdb_close_quiet_fd(s.fd)
+}
+
+// --- manifest: the live-id + revision ledger projection ---
+
+@derive(std.Json)
+pub struct bdb_Entry {
+    pub id: str
+    /// Global revision numbers this task was written at, ascending. BloodDB
+    /// revisions are global sequence numbers, not per-key counters, so the
+    /// ledger is what lets `resolve`/`restore` name an exact past revision.
+    pub revs: Vec<u64>
+    /// Revision that tombstoned the task; `.None` while it is live.
+    pub deleted_at: Option<u64>
+}
+
+@derive(std.Json)
+pub struct bdb_Index {
+    pub entries: Vec<bdb_Entry>
+}
+
+priv fn bdb_empty_index() -> bdb_Index {
+    bdb_Index { entries: Vec.new<bdb_Entry>() }
+}
+
+priv fn bdb_index_read(s: bdb_Store) -> bdb_Index
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = try {
+        bdb_read_raw(s, bdb_manifest, .None)?
+    } catch {
+        blooddb.Error { code, .. } if code == "ERR_NOT_FOUND" => return bdb_empty_index()
+        _ => ?
+    }
+    std.json.decode<bdb_Index>(raw)?
+}
+
+/// Read one document payload and decode it as UTF-8 text. `rev` is `.None` for
+/// the newest value; an explicit revision that never existed fails.
+priv fn bdb_read_raw(s: bdb_Store, key: str, rev: Option<u64>) -> str
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed } {
+    let w = blooddb.window()
+    let row = blooddb.resolve(s.fd, s.idx, mut w, key, rev)?
+    let raw = blooddb.payload(w, row)
+    std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail blooddb.err("ERR_CORRUPT") }
+}
+
+priv fn bdb_put_doc(mut s: bdb_Store, key: str, doc: [u8]) -> u64
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError } {
+    blooddb.put(s.fd, mut s.idx, mut s.buf, key, doc)?
+}
+
+/// Record a freshly appended revision against `id`, clearing any tombstone.
+priv fn bdb_index_bump(mut s: bdb_Store, id: str, rev: u64) -> ()
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let old = bdb_index_read(s)?
+    let entries = Vec.new<bdb_Entry>()
+    let seen = false
+    let i: u64 = 0
+    while i < old.entries.len() {
+        if old.entries.get_cloned(i) is .Some(e) {
+            if e.id == id {
+                let revs = Vec.new<u64>()
+                let k: u64 = 0
+                while k < e.revs.len() {
+                    if e.revs.get_cloned(k) is .Some(r) { revs.push(r) }
+                    k += 1
+                }
+                revs.push(rev)
+                entries.push(bdb_Entry { id: e.id.clone(), revs: revs, deleted_at: .None })
+                seen = true
+            } else {
+                entries.push(e)
+            }
+        }
+        i += 1
+    }
+    if !seen {
+        entries.push(bdb_Entry { id: id.clone(), revs: [rev], deleted_at: .None })
+    }
+    let json = std.json.encode(bdb_Index { entries: entries })
+    let _ = bdb_put_doc(mut s, bdb_manifest, std.bytes.of_str(json))?
+}
+
+/// Record a tombstone revision while keeping the earlier trail.
+priv fn bdb_index_tombstone(mut s: bdb_Store, id: str, rev: u64) -> ()
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let old = bdb_index_read(s)?
+    let entries = Vec.new<bdb_Entry>()
+    let i: u64 = 0
+    while i < old.entries.len() {
+        if old.entries.get_cloned(i) is .Some(e) {
+            if e.id == id {
+                let revs = Vec.new<u64>()
+                let k: u64 = 0
+                while k < e.revs.len() {
+                    if e.revs.get_cloned(k) is .Some(r) { revs.push(r) }
+                    k += 1
+                }
+                revs.push(rev)
+                entries.push(bdb_Entry { id: e.id.clone(), revs: revs, deleted_at: .Some(rev) })
+            } else {
+                entries.push(e)
+            }
+        }
+        i += 1
+    }
+    let json = std.json.encode(bdb_Index { entries: entries })
+    let _ = bdb_put_doc(mut s, bdb_manifest, std.bytes.of_str(json))?
+}
+
+priv fn bdb_ledger_entry(s: bdb_Store, id: str) -> Option<bdb_Entry>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let idx = bdb_index_read(s)?
+    let i: u64 = 0
+    while i < idx.entries.len() {
+        if idx.entries.get_cloned(i) is .Some(e) {
+            if e.id == id { return .Some(e) }
+        }
+        i += 1
+    }
+    .None
+}
+
+// --- content authority ---
+
+/// Admission check at the authority boundary: only a task whose hash is the
+/// hash of its own canonical bytes is admitted, and it is rehashed on the way
+/// in so the caller's claim can never survive into storage.
+pub fn bdb_admit(task: Task) -> Task {
+    can_rehash(task)
+}
+
+/// Tamper detection for a task read back out of the store.
+pub fn bdb_trusted(task: Task) -> bool {
+    can_content_hash_valid(task)
+}
+
+// --- task documents ---
+
+/// Decode one stored document, refusing it when the recorded hash is not the
+/// hash of the canonical content that came with it.
+priv fn bdb_decode_task(raw: str) -> Task
+    fails { blooddb.Error, std.json.Bad } {
+    let dto = std.json.decode<bdb_TaskDto>(raw)?
+    let claimed = dto.content_hash.clone()
+    let task = bdb_dto_to_task(dto)
+    if bloodunison.hash_to_hex(task.content_hash) != claimed {
+        fail blooddb.err("ERR_CORRUPT")
+    }
+    task
+}
+
+/// Persist a task as a new revision and return that revision. The task's
+/// content hash is derived here, never trusted.
+pub fn bdb_store_task(mut s: bdb_Store, task: Task) -> u64
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let admitted = bdb_admit(task)
+    let key = bdb_key(admitted.id.clone())
+    let _ = blooddb.check_id(key)?
+    let json = std.json.encode(bdb_task_to_dto(admitted))
+    let rev = bdb_put_doc(mut s, key, std.bytes.of_str(json))?
+    bdb_index_bump(mut s, admitted.id.clone(), rev)?
+    rev
+}
+
+/// The newest revision of a task, or `.None` when it is absent or tombstoned.
+pub fn bdb_get_task(s: bdb_Store, id: str) -> Option<Task>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entry = bdb_ledger_entry(s, id)?
+    if entry is .Some(e) {
+        if e.deleted_at is .None {
+            return .Some(bdb_decode_task(bdb_read_raw(s, bdb_key(id), .None)?)?)
+        }
+    }
+    .None
+}
+
+/// The value a task held at an exact past revision.
+pub fn bdb_get_task_at(s: bdb_Store, id: str, rev: u64) -> Option<Task>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entry = bdb_ledger_entry(s, id)?
+    if entry is .Some(e) {
+        if e.deleted_at is .Some(del_rev) { if del_rev == rev { return .None } }
+        if e.revs.contains(rev) {
+            return .Some(bdb_decode_task(bdb_read_raw(s, bdb_key(id), .Some(rev))?)?)
+        }
+    }
+    .None
+}
+
+/// Every revision of one task, newest first, tombstones included.
+pub fn bdb_revisions(s: bdb_Store, id: str) -> Vec<u64>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out = Vec.new<u64>()
+    let entry = bdb_ledger_entry(s, id)?
+    if entry is .Some(e) {
+        let k = e.revs.len()
+        while k > 0 {
+            k -= 1
+            if e.revs.get_cloned(k) is .Some(r) { out.push(r) }
+        }
+    }
+    out
+}
+
+/// Append an earlier revision's content as a new revision (BloodDB key
+/// restore) and return the new revision number.
+pub fn bdb_restore_task(mut s: bdb_Store, id: str, rev: u64) -> u64
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entry = bdb_ledger_entry(s, id)?
+    if entry is .None { fail blooddb.err("ERR_NOT_FOUND") }
+    let (new_rev, _) = blooddb.restore(s.fd, mut s.idx, mut s.buf, bdb_key(id), rev)?
+    bdb_index_bump(mut s, id, new_rev)?
+    new_rev
+}
+
+/// Tombstone a task. Its revisions stay readable; the id leaves live queries.
+pub fn bdb_delete_task(mut s: bdb_Store, id: str) -> u64
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let entry = bdb_ledger_entry(s, id)?
+    let live = if entry is .Some(e) {
+        e.deleted_at is .None
+    } else {
+        false
+    }
+    if !live { fail blooddb.err("ERR_NOT_FOUND") }
+    let rev = blooddb.remove_doc(s.fd, mut s.idx, mut s.buf, bdb_key(id))?
+    bdb_index_tombstone(mut s, id, rev)?
+    rev
+}
+
+/// Live task ids, in the order they were first persisted.
+pub fn bdb_list_ids(s: bdb_Store) -> Vec<str>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let idx = bdb_index_read(s)?
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < idx.entries.len() {
+        if idx.entries.get_view(i) is .Some(e) {
+            if e.deleted_at is .None { out.push(e.id.clone()) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Every live task, decoded and authority-checked.
+pub fn bdb_list_tasks(s: bdb_Store) -> Vec<Task>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out = Vec.new<Task>()
+    let ids = bdb_list_ids(s)?
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids.get_view(i) is .Some(id) {
+            out.push(bdb_decode_task(bdb_read_raw(s, bdb_key(id.clone()), .None)?)?)
+        }
+        i += 1
+    }
+    out
+}
+
+// --- ledger projections (replace AaronDB read models) ---
+
+/// One status bucket of the live set.
+@derive(Eq)
+pub struct bdb_StatusCount {
+    pub status: str
+    pub count: u64
+}
+
+/// Live tasks per status, in canonical `TaskStatus` order, empty buckets
+/// included so a caller's table never changes shape.
+pub fn bdb_status_counts(s: bdb_Store) -> Vec<bdb_StatusCount>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let names = ["open", "in_progress", "blocked", "completed", "closed"]
+    let counts = std.Map.new<str, u64>()
+    let tasks = bdb_list_tasks(s)?
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(t) {
+            let name = task_status_name(t.status.clone())
+            let cur = counts.lookup(name.clone()) ?? 0
+            counts.insert(name, cur + 1)
+        }
+        i += 1
+    }
+    let out = Vec.new<bdb_StatusCount>()
+    let j: u64 = 0
+    while j < names.len() {
+        out.push(bdb_StatusCount {
+            status: names[j].clone()
+            count: counts.lookup(names[j].clone()) ?? 0
+        })
+        j += 1
+    }
+    out
+}
+
+/// Elapsed time from creation to last update for one finished task.
+@derive(Eq)
+pub struct bdb_CycleTime {
+    pub id: str
+    pub created_at: i64
+    pub closed_at: i64
+    pub cycle_ns: i64
+}
+
+priv fn bdb_is_finished(status: TaskStatus) -> bool {
+    match status {
+        TaskStatus.Completed => true
+        TaskStatus.Closed => true
+        _ => false
+    }
+}
+
+/// Cycle times of every finished live task, oldest finish first. A task still
+/// open has no cycle time and is omitted rather than reported as zero.
+pub fn bdb_cycle_times(s: bdb_Store) -> Vec<bdb_CycleTime>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out = Vec.new<bdb_CycleTime>()
+    let tasks = bdb_list_tasks(s)?
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(t) {
+            if bdb_is_finished(t.status.clone()) {
+                let closed_at = if t.closure_reason is .Some(_) { t.updated_at } else { t.updated_at }
+                out.push(bdb_CycleTime {
+                    id: t.id.clone()
+                    created_at: t.created_at
+                    closed_at: closed_at
+                    cycle_ns: closed_at - t.created_at
+                })
+            }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => bdb_cycle_cmp(a, b) }
+    out
+}
+
+priv fn bdb_cycle_cmp(a: bdb_CycleTime, b: bdb_CycleTime) -> Ordering {
+    if a.closed_at < b.closed_at {
+        .Less
+    } else {
+        if a.closed_at > b.closed_at { .Greater } else { .Equal }
+    }
+}
+
+/// Mean cycle time over finished live tasks; `.None` when nothing has finished.
+pub fn bdb_mean_cycle_ns(s: bdb_Store) -> Option<i64>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let rows = bdb_cycle_times(s)?
+    if rows.len() == 0 { return .None }
+    let total: i64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(r) { total += r.cycle_ns }
+        i += 1
+    }
+    .Some(total / rows.len().to_i64())
+}
+
+// --- content addressing (replaces AaronDB hash projections) ---
+
+/// The content address of a task: hex SHA-256 of its canonical bytes.
+pub fn bdb_address(task: Task) -> str {
+    bloodunison.hash_to_hex(can_task_hash(task))
+}
+
+/// The live task whose canonical content hashes to `hex`, if any.
+pub fn bdb_find_by_address(s: bdb_Store, hex: str) -> Option<Task>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tasks = bdb_list_tasks(s)?
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(t) {
+            if bloodunison.hash_to_hex(can_task_hash(t.clone())) == hex {
+                return .Some(t)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// --- lexical search (replaces vector_bridge's ranking seam) ---
+
+/// One lexical hit: the task id and its BM25 score.
+@derive(Eq)
+pub struct bdb_Hit {
+    pub id: str
+    pub score: f64
+}
+
+/// Searchable text of a task: id, title, description and labels. Ranking over
+/// this text is what makes a keyword query find a task whose body says it.
+pub fn bdb_searchable_text(task: Task) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(task.id)
+    b.push_byte(32)
+    b.push_str(task.title)
+    b.push_byte(32)
+    b.push_str(task.description)
+    let i: u64 = 0
+    while i < task.labels.len() {
+        if task.labels.get_view(i) is .Some(l) {
+            b.push_byte(32)
+            b.push_str(l.clone())
+        }
+        i += 1
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// BM25 over the live tasks. Hits come back best score first, ties broken by
+/// id so a repeated query never reshuffles its own output.
+pub fn bdb_search(s: bdb_Store, query: str, limit: u64) -> Vec<bdb_Hit>
+    needs { std.sys.Fs } fails { blooddb.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let docs = Vec.new<bloodunison.Bm25Doc<str>>()
+    let tasks = bdb_list_tasks(s)?
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_view(i) is .Some(t) {
+            docs.push(bloodunison.Bm25Doc<str> {
+                id: t.id.clone()
+                tokens: bloodunison.bm25_tokenize(bdb_searchable_text(t.clone()))
+            })
+        }
+        i += 1
+    }
+    let ranked = bloodunison.bm25_rank<str>(query, docs)
+    ranked.sort_by { a, b => bdb_hit_cmp(a, b) }
+    let out = Vec.new<bdb_Hit>()
+    let n = if limit < ranked.len() { limit } else { ranked.len() }
+    let k: u64 = 0
+    while k < n {
+        if ranked.get_view(k) is .Some(h) {
+            out.push(bdb_Hit { id: h.id.clone(), score: h.score })
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn bdb_hit_cmp(a: bloodunison.Bm25Hit<str>, b: bloodunison.Bm25Hit<str>) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else {
+        if a.score < b.score {
+            .Greater
+        } else {
+            if a.id < b.id { .Less } else { if a.id > b.id { .Greater } else { .Equal } }
+        }
+    }
+}
+
+/// Turn a query into the token list the lexical index uses — exposed so a
+/// caller can show what the search actually looked for.
+pub fn bdb_query_tokens(query: str) -> Vec<str> {
+    bloodunison.bm25_tokenize(query)
+}
+
+// --- tests ---
+
+priv fn bdb_mk(move id: str, move title: str, move status: TaskStatus, created: i64, updated: i64) -> Task {
+    let body = "store body for ${id}"
+    bld_build_full(
+        move id,
+        move title,
+        move body,
+        move status,
+        .None,
+        1,
+        created,
+        updated,
+        [],
+        ["core"],
+        .None,
+        TaskKind.Feature
+    )
+}
+
+test "bdb_store persists, reopens and lists tasks from one file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-store-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let path = std.path.join(dir.path(), "w1-store.bdb")
+        {
+            let s = bdb_open(path.clone())?
+            defer bdb_close_quiet(move s)
+            let rev = bdb_store_task(mut s, bdb_mk("bk-1", "first task", TaskStatus.Open, 10, 10))?
+            assert rev == 1
+            assert bdb_list_ids(s)? == ["bk-1"]
+            let got = bdb_get_task(s, "bk-1")?
+            if got is .Some(t) { assert t.title == "first task" } else { assert false }
+        }
+        let again = bdb_open(path)?
+        defer bdb_close_quiet(move again)
+        assert bdb_list_ids(again)?.len() == 1
+        let reopened = bdb_get_task(again, "bk-1")?
+        assert reopened.is_some()
+    }
+}
+
+test "bdb_store keeps revision history and restores an earlier revision" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-hist-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w1-history.bdb"))?
+        defer bdb_close_quiet(move s)
+        let r1 = bdb_store_task(mut s, bdb_mk("bk-1", "v1 title", TaskStatus.Open, 1, 1))?
+        let r2 = bdb_store_task(mut s, bdb_mk("bk-1", "v2 title", TaskStatus.InProgress, 1, 2))?
+        assert r2 > r1
+        assert bdb_revisions(s, "bk-1")?.len() == 2
+        let before = bdb_get_task_at(s, "bk-1", r1)?
+        if before is .Some(t) { assert t.title == "v1 title" } else { assert false }
+        let r3 = bdb_restore_task(mut s, "bk-1", r1)?
+        assert r3 > r2
+        assert bdb_revisions(s, "bk-1")?.len() == 3
+        let now = bdb_get_task(s, "bk-1")?
+        if now is .Some(t2) { assert t2.title == "v1 title" } else { assert false }
+    }
+}
+
+test "bdb_store tombstones a task while its revisions stay readable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-del-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w1-delete.bdb"))?
+        defer bdb_close_quiet(move s)
+        let r1 = bdb_store_task(mut s, bdb_mk("bk-1", "doomed", TaskStatus.Open, 1, 1))?
+        let _ = bdb_store_task(mut s, bdb_mk("bk-2", "survivor", TaskStatus.Open, 1, 1))?
+        let _ = bdb_delete_task(mut s, "bk-1")?
+        assert bdb_get_task(s, "bk-1")? is .None
+        assert bdb_get_task_at(s, "bk-1", r1)?.is_some()
+        assert bdb_list_ids(s)? == ["bk-2"]
+        let gone = try { let _ = bdb_delete_task(mut s, "bk-1")?; false }
+            catch { blooddb.Error { .. } => true, _ => ? }
+        assert gone
+    }
+}
+
+test "bdb_store projects status counts and cycle times" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-proj-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w1-proj.bdb"))?
+        defer bdb_close_quiet(move s)
+        let _ = bdb_store_task(mut s, bdb_mk("bk-1", "open one", TaskStatus.Open, 1, 1))?
+        let _ = bdb_store_task(mut s, bdb_mk("bk-2", "done one", TaskStatus.Completed, 100, 500))?
+        let _ = bdb_store_task(mut s, bdb_mk("bk-3", "done two", TaskStatus.Closed, 100, 300))?
+        let counts = bdb_status_counts(s)?
+        assert counts.len() == 5
+        assert counts[0].count == 1 && counts[3].count == 1 && counts[4].count == 1
+        let cycles = bdb_cycle_times(s)?
+        assert cycles.len() == 2
+        assert cycles[0].id == "bk-3" && cycles[0].cycle_ns == 200
+        assert cycles[1].id == "bk-2" && cycles[1].cycle_ns == 400
+        let mean = bdb_mean_cycle_ns(s)?
+        assert mean.is_some()
+        assert mean.unwrap_or(-1) == 300
+    }
+}
+
+test "bdb_store ranks live tasks by BM25 and addresses them by content" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-srch-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w1-search.bdb"))?
+        defer bdb_close_quiet(move s)
+        let a = bdb_mk("bk-1", "blooddb revision history", TaskStatus.Open, 1, 1)
+        let b = bdb_mk("bk-2", "telegram delivery mechanics", TaskStatus.Open, 1, 1)
+        let _ = bdb_store_task(mut s, a)?
+        let _ = bdb_store_task(mut s, b)?
+        let hits = bdb_search(s, "revision history", 10)?
+        assert hits.len() >= 1
+        assert hits[0].id == "bk-1"
+        assert bdb_query_tokens("Revision History!").len() == 2
+        let t = bdb_get_task(s, "bk-1")?
+        if t is .Some(task) {
+            let hex = bdb_address(task.clone())
+            let hit = bdb_find_by_address(s, hex)?
+            if hit is .Some(found) { assert found.id == "bk-1" } else { assert false }
+        } else {
+            assert false
+        }
+        assert bdb_find_by_address(s, "no-such-address")? is .None
+    }
+}
+
+test "bdb_store refuses a document whose recorded hash is not its content" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-tamp-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w1-tamper.bdb"))?
+        defer bdb_close_quiet(move s)
+        let t = bdb_mk("bk-1", "honest title", TaskStatus.Open, 1, 1)
+        let _ = bdb_store_task(mut s, t.clone())?
+        let mut_dto = bdb_task_to_dto(bdb_admit(t))
+        let lied = bdb_TaskDto {
+            id: mut_dto.id.clone()
+            title: "tampered title"
+            description: mut_dto.description.clone()
+            status: mut_dto.status.clone()
+            assignee: mut_dto.assignee.clone()
+            priority: mut_dto.priority
+            created_at: mut_dto.created_at
+            updated_at: mut_dto.updated_at
+            relationships: mut_dto.relationships.clone()
+            labels: mut_dto.labels.clone()
+            content_hash: mut_dto.content_hash.clone()
+            parent_id: mut_dto.parent_id.clone()
+            kind: mut_dto.kind.clone()
+            defer_until: mut_dto.defer_until
+            closure_reason: mut_dto.closure_reason.clone()
+            gate_due: mut_dto.gate_due
+            gate_satisfied: mut_dto.gate_satisfied
+            claim_lease_expires_at: mut_dto.claim_lease_expires_at
+        }
+        let json = std.json.encode(lied)
+        let _ = blooddb.put(s.fd, mut s.idx, mut s.buf, bdb_key("bk-1"), std.bytes.of_str(json))?
+        let refused = try { let _ = bdb_get_task(s, "bk-1")?; false }
+            catch { blooddb.Error { code, .. } => code == "ERR_CORRUPT", _ => ? }
+        assert refused
+    }
+}

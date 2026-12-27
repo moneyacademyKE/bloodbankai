@@ -1,0 +1,816 @@
+namespace bloodbankai
+
+// Molecule operations — the Beads-style pour/wisp/bond/squash verbs layered on
+// top of the existing seams, reusing rather than rebuilding:
+//   * `wisps.blood`   — templates, binding, the molecule registry
+//     (`mol_instantiate`, `mol_bind`, `mol_ledger_*`, `mol_hash`) and the wisp
+//     lifecycle (`wisp_create`, expiry rows, `wisp_gc`).
+//   * `blooddb_store.blood` — the `.bdb` task store: revisions, tombstones,
+//     history that survives a squash.
+//   * `graph.blood`   — blocking-relation policy and cycle refusal
+//     (`gph_would_cycle`, `gph_all_edges`).
+//   * `memory.blood`  — content-addressed insights (`mem_remember`).
+//
+// Deliberate design points:
+//   * `mops_pour` is a thin pass-through to `mol_instantiate`: persistent
+//     molecules already exist; this verb names the intent, it does not fork it.
+//   * `mops_wisp` instantiates the same bound nodes but with `TaskKind.Wisp`
+//     and an expiry row via `wisp_create`, so `wisp_gc` burns the whole
+//     molecule cleanly with an archive trail. Instance + provenance rows still
+//     land in the molecule registry so provenance and squash keep working.
+//   * `mops_bond` reuses the instance for the same template + bindings (the
+//     bond idempotency key is template + fingerprint, not target) and wires the
+//     sub-molecule's terminal nodes (no outgoing blocking edge) as `Blocks`
+//     edges ONTO the target task — the target waits on the sub-molecule.
+//     Every new edge is cycle-checked against the whole live graph.
+//   * `mops_squash` tombstones the instance's node tasks (revisions stay
+//     readable in the `.bdb` — history is preserved, not erased), writes one
+//     summary task, and records one `mem_remember` insight.
+//   * No clock: every verb takes an explicit `now`.
+//   * Flat-namespace discipline: every helper here is prefixed `mops_`.
+
+// ── shared helpers ─────────────────────────────────────────────────────────
+
+/// Decimal text of an integer (expiry values handed to `wisp_create`).
+priv fn mops_i64_text(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+/// Stable task id for one node of an instance: "bk-" + 8 hex chars derived
+/// from the instance id and node name (the same shape `mol_task_id_for` uses).
+priv fn mops_task_id_for(instance_id: str, node: str) -> str {
+    let hex = mol_hash("${instance_id}|${node}")
+    "bk-${hex[0..8].clone()}"
+}
+
+/// The task id bound to one node name in an instance's node list.
+priv fn mops_lookup_node_task(rows: Vec<Mol_NodeTask>, node: str) -> Option<str> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if row.node == node {
+                return .Some(row.task_id)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// A template row by hash or name. (`mol_find_template_row` is private to
+/// `wisps.blood`, so the registry scan lives here over the public ledger.)
+priv fn mops_find_template_row(ledger: Mol_Ledger, reference: str) -> Option<Mol_TemplateRow> {
+    let i: u64 = 0
+    while i < ledger.templates.len() {
+        if ledger.templates.get_cloned(i) is .Some(row) {
+            if row.hash == reference || row.name == reference {
+                return .Some(row)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// An instance row by instance id.
+priv fn mops_find_instance(ledger: Mol_Ledger, instance_id: str) -> Option<Mol_InstanceRow> {
+    let i: u64 = 0
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            if row.instance_id == instance_id {
+                return .Some(row)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// An instance row by its idempotency key.
+priv fn mops_find_instance_by_key(ledger: Mol_Ledger, key: str) -> Option<Mol_InstanceRow> {
+    let i: u64 = 0
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            if row.idempotency_key == key {
+                return .Some(row)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Open the workspace `.bdb` store, creating the directory when absent.
+priv fn mops_db_open(workspace: str) -> Result<bdb_Store, Wisp_Err> needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(workspace)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not create workspace directory: ${workspace}" })
+    }
+    let store = try {
+        bdb_open(std.path.join(workspace, wisp_db_file))?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not open the task store in ${workspace}" })
+    }
+    .Ok(store)
+}
+
+/// Read one task, treating any store failure as "absent" — callers that need
+/// a hard error check the `Option` themselves.
+priv fn mops_get_task(store: bdb_Store, id: str) -> Option<Task> needs { std.sys.Fs } {
+    bdb_get_task(store, id) catch { _ => .None }
+}
+
+/// Rebuild a task with a new relationship list and `updated_at`, content hash
+/// recomputed from the canonical bytes (the authority seam, never trusted).
+priv fn mops_task_with_rels(move task: Task, move relationships: Vec<Relationship>, now: i64) -> Task {
+    can_rehash(Task {
+        id: task.id
+        title: task.title
+        description: task.description
+        status: task.status
+        assignee: task.assignee
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: relationships
+        labels: task.labels
+        content_hash: can_empty_hash()
+        parent_id: task.parent_id
+        kind: task.kind
+        defer_until: task.defer_until
+        closure_reason: task.closure_reason
+        gate_due: task.gate_due
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: task.claim_lease_expires_at
+    })
+}
+
+/// Copy a relationship list, appending one new edge.
+priv fn mops_rels_plus(rels: Vec<Relationship>, target_id: str, relation: RelationType) -> Vec<Relationship> {
+    let tid = target_id.clone()
+    let rel = relation.clone()
+    let out = Vec.new<Relationship>()
+    let i: u64 = 0
+    while i < rels.len() {
+        if rels.get_cloned(i) is .Some(r) {
+            out.push(r)
+        }
+        i += 1
+    }
+    out.push(Relationship { target_id: tid, relation: rel })
+    out
+}
+
+/// Does the task already carry this exact edge?
+priv fn mops_has_edge(task: Task, target_id: str, relation: RelationType) -> bool {
+    let i: u64 = 0
+    while i < task.relationships.len() {
+        if task.relationships[i].target_id == target_id && task.relationships[i].relation == relation {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// JSON array of `{node, task_id}` rows, in instance order.
+priv fn mops_node_tasks_json(rows: Vec<Mol_NodeTask>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push("{\"node\":${wisp_json_quote(row.node)},\"task_id\":${wisp_json_quote(row.task_id)}}")
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Append provenance rows for one instance's node tasks to an existing list.
+priv fn mops_provenance_plus(
+    existing: Vec<Mol_ProvenanceRow>,
+    template_hash: str,
+    instance_id: str,
+    node_tasks: Vec<Mol_NodeTask>
+) -> Vec<Mol_ProvenanceRow> {
+    let out = Vec.new<Mol_ProvenanceRow>()
+    let i: u64 = 0
+    while i < existing.len() {
+        if existing.get_cloned(i) is .Some(row) {
+            out.push(row)
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < node_tasks.len() {
+        if node_tasks.get_cloned(k) is .Some(row) {
+            out.push(Mol_ProvenanceRow {
+                task_id: row.task_id.clone()
+                template_hash: template_hash.clone()
+                instance_id: instance_id.clone()
+                node: row.node.clone()
+            })
+        }
+        k += 1
+    }
+    out
+}
+
+/// Copy an instance list, dropping one instance id.
+priv fn mops_instances_without(instances: Vec<Mol_InstanceRow>, instance_id: str) -> Vec<Mol_InstanceRow> {
+    let out = Vec.new<Mol_InstanceRow>()
+    let i: u64 = 0
+    while i < instances.len() {
+        if instances.get_cloned(i) is .Some(row) {
+            if row.instance_id != instance_id {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ── 1) pour: a persistent molecule ─────────────────────────────────────────
+
+/// Instantiate a molecule as ordinary, persistent work. Everything — template
+/// resolution, binding, idempotency, storage, provenance — is `mol_instantiate`'s
+/// job; this verb is the named entry point, not a second implementation.
+pub fn mops_pour(
+    workspace: str,
+    template_ref: str,
+    raw_bindings: Vec<str>,
+    idempotency_key: str,
+    now: i64
+) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    mol_instantiate(workspace, template_ref, raw_bindings, idempotency_key, now)
+}
+
+// ── 2) wisp: an ephemeral molecule ─────────────────────────────────────────
+
+/// Instantiate a molecule as ephemeral work: every node task is created with
+/// `TaskKind.Wisp` and one shared expiry (`now + ttl_secs`), recorded through
+/// `wisp_create` so `wisp_gc` burns the whole molecule cleanly — archive row
+/// before tombstone, per wisp. Instance and provenance rows still land in the
+/// molecule registry, so `mol_provenance_of_task` and `mops_squash` see wisps.
+pub fn mops_wisp(
+    workspace: str,
+    template_ref: str,
+    raw_bindings: Vec<str>,
+    ttl_secs: i64,
+    now: i64
+) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    if ttl_secs <= 0 {
+        return .Err(Wisp_Err { message: "wisp molecule ttl must be positive seconds" })
+    }
+    let ledger = mol_ledger_load(workspace)?
+    let row = match mops_find_template_row(ledger.clone(), template_ref.clone()) {
+        .Some(row) => row
+        .None => return .Err(Wisp_Err { message: "no such molecule template: ${template_ref}" })
+    }
+    let template = mol_decode_template(row.source.clone())?
+    let bound = mol_bind(template.clone(), raw_bindings)?
+    let fingerprint = mol_fingerprint(row.hash.clone(), bound.bindings.clone())
+    let instance_id = "mw-${mol_hash("${fingerprint}|wisp|${now}")[0..8].clone()}"
+    let expiry = now + ttl_secs * time_second_ns
+    let expiry_text = mops_i64_text(expiry)
+    // Ids first: an edge or a parent needs the id of a node built later.
+    let node_tasks = Vec.new<Mol_NodeTask>()
+    let a: u64 = 0
+    while a < bound.nodes.len() {
+        if bound.nodes.get_cloned(a) is .Some(node) {
+            node_tasks.push(Mol_NodeTask {
+                node: node.name.clone()
+                task_id: mops_task_id_for(instance_id.clone(), node.name.clone())
+            })
+        }
+        a += 1
+    }
+    // One task per node, kind Wisp, edges and parent wired from the template,
+    // each admitted through `wisp_create` so the expiry row lands in the
+    // wisp ledger beside the task store.
+    let stored = Vec.new<Mol_NodeTask>()
+    let b: u64 = 0
+    while b < bound.nodes.len() {
+        if bound.nodes.get_cloned(b) is .Some(node) {
+            let rels = Vec.new<Relationship>()
+            let e: u64 = 0
+            while e < template.edges.len() {
+                if template.edges.get_cloned(e) is .Some(edge) {
+                    if edge.from == node.name {
+                        if mops_lookup_node_task(node_tasks.clone(), edge.to.clone()) is .Some(target) {
+                            rels.push(Relationship { target_id: target, relation: edge.relation.clone() })
+                        }
+                    }
+                }
+                e += 1
+            }
+            let parent_id: Option<str> = match node.parent.clone() {
+                .Some(parent) => mops_lookup_node_task(node_tasks.clone(), parent)
+                .None => .None
+            }
+            let labels = Vec.new<str>()
+            labels.push("molecule")
+            labels.push(template.name.clone())
+            labels.push("wisp")
+            let l: u64 = 0
+            while l < node.labels.len() {
+                if node.labels.get_cloned(l) is .Some(label) {
+                    labels.push(label)
+                }
+                l += 1
+            }
+            let task_id = mops_lookup_node_task(node_tasks.clone(), node.name.clone()) ?? ""
+            let task_id_stored = task_id.clone()
+            let built = bld_build_full(
+                task_id,
+                node.title.clone(),
+                node.description.clone(),
+                TaskStatus.Open,
+                .None,
+                node.priority,
+                now,
+                now,
+                rels,
+                labels,
+                parent_id,
+                TaskKind.Wisp
+            )
+            let _ = wisp_create(workspace, built, ["--expires-at", expiry_text.clone()], now)?
+            stored.push(Mol_NodeTask { node: node.name.clone(), task_id: task_id_stored })
+        }
+        b += 1
+    }
+    // Registry rows: the instance (so squash finds it) and per-task provenance.
+    let instance = Mol_InstanceRow {
+        template_hash: row.hash.clone()
+        idempotency_key: "wisp|${fingerprint}|${now}"
+        fingerprint: fingerprint.clone()
+        instance_id: instance_id.clone()
+        bindings_json: mol_bindings_json(bound.bindings.clone())
+        node_tasks: stored.clone()
+        created_at: now
+    }
+    let instances = Vec.new<Mol_InstanceRow>()
+    let r: u64 = 0
+    while r < ledger.instances.len() {
+        if ledger.instances.get_cloned(r) is .Some(existing_row) {
+            instances.push(existing_row)
+        }
+        r += 1
+    }
+    instances.push(instance.clone())
+    mol_ledger_save(
+        workspace,
+        Mol_Ledger {
+            templates: ledger.templates.clone()
+            instances: instances
+            provenance: mops_provenance_plus(ledger.provenance.clone(), row.hash.clone(), instance_id.clone(), stored.clone())
+        }
+    )?
+    .Ok("{\"kind\":\"wisp\",\"instance_id\":${wisp_json_quote(instance_id)},\"template\":${wisp_json_quote(template.name)},\"template_hash\":${wisp_json_quote(row.hash)},\"expires_at\":${wisp_i64_json(expiry)},\"tasks\":${mops_node_tasks_json(stored)}}")
+}
+
+// ── 3) bond: wire a sub-molecule onto a target task ────────────────────────
+
+/// Dynamically instantiate a sub-molecule and wire its terminal nodes (nodes
+/// with no outgoing blocking edge — the molecule's endpoints) as `Blocks`
+/// edges ONTO `target_task_id`: the target waits until the sub-molecule's
+/// endpoints are satisfied. The instance is keyed by template + bindings (not
+/// target), so bonding the same template twice reuses one instance and the
+/// wiring is deduplicated per target. Every proposed edge is cycle-checked
+/// against the whole live dependency graph with `gph_would_cycle`.
+pub fn mops_bond(
+    workspace: str,
+    target_task_id: str,
+    template_ref: str,
+    raw_bindings: Vec<str>,
+    now: i64
+) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    // Resolve the template up front so the bond key uses its canonical hash.
+    let ledger = mol_ledger_load(workspace)?
+    let row = match mops_find_template_row(ledger.clone(), template_ref.clone()) {
+        .Some(row) => row
+        .None => return .Err(Wisp_Err { message: "no such molecule template: ${template_ref}" })
+    }
+    let template = mol_decode_template(row.source.clone())?
+    let probe = mol_bind(template.clone(), raw_bindings.clone())?
+    let fingerprint = mol_fingerprint(row.hash.clone(), probe.bindings.clone())
+    let bond_key = "bond|${row.hash}|${fingerprint}"
+    let _ = mol_instantiate(workspace, template_ref.clone(), raw_bindings, bond_key, now)?
+    // Reload: the instantiate above may have just written the instance.
+    let ledger = mol_ledger_load(workspace)?
+    let instance = match mops_find_instance_by_key(ledger.clone(), bond_key.clone()) {
+        .Some(instance) => instance
+        .None => return .Err(Wisp_Err { message: "bond could not find its own instance for ${template_ref}" })
+    }
+    // Terminal nodes: no outgoing blocking edge in the template. With no
+    // blocking edges at all, every node is an endpoint.
+    let terminals = Vec.new<Mol_NodeTask>()
+    let n: u64 = 0
+    while n < template.nodes.len() {
+        if template.nodes.get_cloned(n) is .Some(node) {
+            let has_outgoing = false
+            let e: u64 = 0
+            while e < template.edges.len() && !has_outgoing {
+                if template.edges.get_cloned(e) is .Some(edge) {
+                    if edge.from == node.name && gph_is_blocking_relation(edge.relation.clone()) {
+                        has_outgoing = true
+                    }
+                }
+                e += 1
+            }
+            if !has_outgoing {
+                if mops_lookup_node_task(instance.node_tasks.clone(), node.name.clone()) is .Some(task_id) {
+                    terminals.push(Mol_NodeTask { node: node.name.clone(), task_id: task_id })
+                }
+            }
+        }
+        n += 1
+    }
+    if terminals.len() == 0 {
+        return .Err(Wisp_Err { message: "molecule has no terminal node to bond: ${template_ref}" })
+    }
+    let store = mops_db_open(workspace)?
+    let target = match mops_get_task(store, target_task_id.clone()) {
+        .Some(t) => t
+        .None => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "no such target task: ${target_task_id}" })
+        }
+    }
+    // The live edge set, for cycle refusal.
+    let tasks = try {
+        bdb_list_tasks(store)?
+    } catch {
+        _ => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "could not list tasks in ${workspace}" })
+        }
+    }
+    let edges = gph_all_edges(tasks)
+    let wired = Vec.new<str>()
+    let skipped = Vec.new<str>()
+    let t: u64 = 0
+    while t < terminals.len() {
+        if terminals.get_cloned(t) is .Some(terminal) {
+            if mops_has_edge(target.clone(), terminal.task_id.clone(), RelationType.Blocks) {
+                skipped.push(terminal.task_id.clone())
+            } else {
+                // Proposed edge: target -> terminal (target is blocked by the
+                // terminal). Cycle iff the terminal can already reach the target.
+                if gph_would_cycle(edges.clone(), target_task_id.clone(), terminal.task_id.clone()) {
+                    bdb_close_quiet(move store)
+                    return .Err(Wisp_Err { message: "bonding ${terminal.task_id} onto ${target_task_id} creates a dependency cycle" })
+                }
+                let updated = mops_task_with_rels(
+                    target.clone(),
+                    mops_rels_plus(target.relationships.clone(), terminal.task_id.clone(), RelationType.Blocks),
+                    now
+                )
+                try {
+                    let _ = bdb_store_task(mut store, updated.clone())?
+                } catch {
+                    _ => {
+                        bdb_close_quiet(move store)
+                        return .Err(Wisp_Err { message: "could not store bonded task ${target_task_id}" })
+                    }
+                }
+                wired.push(terminal.task_id.clone())
+            }
+        }
+        t += 1
+    }
+    bdb_close_quiet(move store)
+    .Ok("{\"action\":\"bond\",\"target\":${wisp_json_quote(target_task_id)},\"instance_id\":${wisp_json_quote(instance.instance_id)},\"template\":${wisp_json_quote(template.name)},\"wired\":${mops_node_tasks_json(wired_to_rows(wired))},\"already_wired\":${mops_node_tasks_json(wired_to_rows(skipped))}}")
+}
+
+/// Node-task rows from bare task ids, node name empty — JSON shape only.
+priv fn wired_to_rows(ids: Vec<str>) -> Vec<Mol_NodeTask> {
+    let out = Vec.new<Mol_NodeTask>()
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids.get_cloned(i) is .Some(id) {
+            out.push(Mol_NodeTask { node: "", task_id: id })
+        }
+        i += 1
+    }
+    out
+}
+
+// ── 4) squash: collapse an instance into a summary ─────────────────────────
+
+/// Collapse one molecule instance into a single summary `Task` plus one
+/// `mem_remember` insight. The node tasks are tombstoned, not erased: every
+/// revision stays readable in the `.bdb` (`bdb_revisions`), so the collapse is
+/// auditable. The instance row leaves the registry; provenance rows stay.
+pub fn mops_squash(
+    workspace: str,
+    instance_id: str,
+    summary_title: str,
+    now: i64
+) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let instance = match mops_find_instance(ledger.clone(), instance_id.clone()) {
+        .Some(instance) => instance
+        .None => return .Err(Wisp_Err { message: "no such molecule instance: ${instance_id}" })
+    }
+    let template_name = mol_template_name(ledger.clone(), instance.template_hash.clone())
+    let summary_id = "bk-${mol_hash("squash|${instance_id}|${now}")[0..8].clone()}"
+    let store = mops_db_open(workspace)?
+    // Tombstone each node task; a missing one is recorded, never fatal — the
+    // collapse must reflect reality, and reality is in the store.
+    let collapsed = Vec.new<str>()
+    let missing = Vec.new<str>()
+    let titles = Vec.new<str>()
+    let i: u64 = 0
+    while i < instance.node_tasks.len() {
+        if instance.node_tasks.get_cloned(i) is .Some(row) {
+            match mops_get_task(store, row.task_id.clone()) {
+                .Some(task) => {
+                    titles.push("${row.node}: ${task.title}")
+                    try {
+                        let _ = bdb_delete_task(mut store, row.task_id.clone())?
+                    } catch {
+                        _ => {
+                            bdb_close_quiet(move store)
+                            return .Err(Wisp_Err { message: "could not tombstone molecule task ${row.task_id}" })
+                        }
+                    }
+                    collapsed.push(row.task_id.clone())
+                }
+                .None => missing.push(row.task_id.clone())
+            }
+        }
+        i += 1
+    }
+    // The summary task carries the instance identity in its labels and lists
+    // what it absorbed in its description.
+    let summary_labels = Vec.new<str>()
+    summary_labels.push("molecule")
+    summary_labels.push("squash")
+    summary_labels.push(instance_id.clone())
+    let description = "Squashed molecule instance ${instance_id} (${template_name}); collapsed ${collapsed.len()} task(s)"
+    let summary = bld_build_full(
+        summary_id.clone(),
+        summary_title.clone(),
+        description,
+        TaskStatus.Open,
+        .None,
+        1,
+        now,
+        now,
+        [],
+        summary_labels,
+        .None,
+        TaskKind.DefaultTask
+    )
+    try {
+        let _ = bdb_store_task(mut store, summary.clone())?
+    } catch {
+        _ => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "could not store squash summary ${summary_id}" })
+        }
+    }
+    bdb_close_quiet(move store)
+    // One insight, content-addressed by `mem_remember` (idempotent on text).
+    let insight = "Molecule ${instance_id} (${template_name}) squashed into ${summary_id}: ${collapsed.len()} task(s) collapsed, history preserved in blooddb"
+    let mem = match mem_remember(workspace, insight.clone(), now) {
+        .Ok(m) => m
+        .Err(e) => return .Err(Wisp_Err { message: "could not record squash memory: ${e}" })
+    }
+    // The instance leaves the registry; templates and provenance stay.
+    mol_ledger_save(
+        workspace,
+        Mol_Ledger {
+            templates: ledger.templates.clone()
+            instances: mops_instances_without(ledger.instances.clone(), instance_id.clone())
+            provenance: ledger.provenance.clone()
+        }
+    )?
+    .Ok("{\"action\":\"squash\",\"summary_id\":${wisp_json_quote(summary_id)},\"summary_title\":${wisp_json_quote(summary_title)},\"instance_id\":${wisp_json_quote(instance_id)},\"template\":${wisp_json_quote(template_name)},\"collapsed\":${mops_node_tasks_json(wired_to_rows(collapsed))},\"already_gone\":${mops_node_tasks_json(wired_to_rows(missing))},\"memory_hash\":${wisp_json_quote(bloodunison.hash_to_hex(mem.content_hash))},\"source_history_preserved\":true}")
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+priv fn mops_test_source() -> str {
+    "{\"schema\":1,\"name\":\"mops-slice\",\"variables\":[{\"name\":\"area\",\"required\":true}],\"nodes\":[{\"name\":\"design\",\"title\":\"Design {{area}}\"},{\"name\":\"build\",\"title\":\"Build {{area}}\",\"parent\":\"design\"}],\"edges\":[{\"from\":\"build\",\"to\":\"design\",\"relation\":\"blocks\"}]}"
+}
+
+/// The provenance task id for one node of the first instance holding it.
+priv fn mops_test_task_for_node(ws: str, node: str) -> Option<str>
+    needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(ws) catch { _ => return .None }
+    let i: u64 = 0
+    while i < ledger.provenance.len() {
+        if ledger.provenance.get_cloned(i) is .Some(row) {
+            if row.node == node {
+                return .Some(row.task_id)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mops_test_first_instance_id(ws: str) -> Option<str>
+    needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(ws) catch { _ => return .None }
+    if ledger.instances.get_cloned(0) is .Some(row) {
+        return .Some(row.instance_id)
+    }
+    .None
+}
+
+test "mops: pour instantiates persistently and stays idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-pour-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 1000
+        let _ = mol_register_template(ws, mops_test_source())?
+        let first = mops_pour(ws, "mops-slice", ["area=core"], "k1", now)?
+        assert first.contains("\"already_existed\":false")
+        assert first.contains("\"node\":\"build\"")
+        let repeat = mops_pour(ws, "mops-slice", ["area=core"], "k1", now + 5)?
+        assert repeat.contains("\"already_existed\":true")
+        assert mol_ledger_load(ws)?.instances.len() == 1
+        // The tasks are ordinary persistent work in the store.
+        let build_id = mops_test_task_for_node(ws, "build") ?? ""
+        assert build_id != ""
+        let store = mops_db_open(ws)?
+        let found = mops_get_task(store, build_id.clone())
+        bdb_close_quiet(move store)
+        assert found is .Some(t) && t.title == "Build core"
+        assert found is .Some(t) && t.kind == TaskKind.DefaultTask
+        // Unknown template is an error, never an empty answer.
+        let refused = try {
+            let _ = mops_pour(ws, "no-such", [], "k2", now)?
+            false
+        } catch {
+            _ => true
+        }
+        assert refused
+    }
+}
+
+test "mops: wisp molecules expire and gc burns the whole molecule" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-mwisp-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 1000
+        let _ = mol_register_template(ws, mops_test_source())?
+        let created = mops_wisp(ws, "mops-slice", ["area=w"], 60, now)?
+        assert created.contains("\"kind\":\"wisp\"")
+        assert created.contains("\"expires_at\":${wisp_i64_json(now + 60 * time_second_ns)}")
+        let build_id = mops_test_task_for_node(ws, "build") ?? ""
+        let design_id = mops_test_task_for_node(ws, "design") ?? ""
+        assert build_id != "" && design_id != ""
+        // Every node task is a wisp with the shared expiry, edges wired.
+        let store = mops_db_open(ws)?
+        let build = mops_get_task(store, build_id.clone())
+        bdb_close_quiet(move store)
+        assert build is .Some(t) && t.kind == TaskKind.Wisp
+        assert build is .Some(t) && t.labels.contains("wisp")
+        assert build is .Some(t) && t.relationships.len() == 1
+        assert build is .Some(t) && t.relationships[0].target_id == design_id
+        assert wisp_expiry(ws, build_id.clone())? == .Some(now + 60 * time_second_ns)
+        // The molecule burns cleanly through the ordinary wisp gc.
+        let burned = wisp_gc(ws, [], now + 61 * time_second_ns)?
+        assert burned.contains("\"count\":2")
+        assert burned.contains("\"archived_before_removal\":true")
+        let store2 = mops_db_open(ws)?
+        let gone = mops_get_task(store2, build_id.clone())
+        bdb_close_quiet(move store2)
+        assert gone is .None
+        assert wisp_archives(ws, build_id.clone())?.contains("\"action\":\"gc\"")
+        // A non-positive ttl refuses before anything is written.
+        let bad_ttl = try {
+            let _ = mops_wisp(ws, "mops-slice", ["area=x"], 0, now)?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad_ttl
+    }
+}
+
+test "mops: bond wires terminals onto the target and refuses cycles" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-bond-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 1000
+        let _ = mol_register_template(ws, mops_test_source())?
+        // A plain target task to bond onto.
+        let target = bld_build_full(
+            "bk-target", "Ship the slice", "", TaskStatus.Open, .None, 1, now, now, [], [], .None, TaskKind.DefaultTask
+        )
+        let store = mops_db_open(ws)?
+        try {
+            let _ = bdb_store_task(mut store, target.clone())?
+        } catch {
+            _ => {
+                bdb_close_quiet(move store)
+                return assert false
+            }
+        }
+        bdb_close_quiet(move store)
+        let bonded = mops_bond(ws, "bk-target", "mops-slice", ["area=core"], now)?
+        assert bonded.contains("\"action\":\"bond\"")
+        // The terminal node is the one with no outgoing blocking edge: design
+        // (build blocks design, so build is not an endpoint).
+        let design_id = mops_test_task_for_node(ws, "design") ?? ""
+        assert design_id != ""
+        assert bonded.contains("\"task_id\":\"${design_id}\"")
+        // The target now blocks on the sub-molecule's terminal node.
+        let store2 = mops_db_open(ws)?
+        let after = mops_get_task(store2, "bk-target")
+        bdb_close_quiet(move store2)
+        assert after is .Some(t) && t.relationships.len() == 1
+        assert after is .Some(t) && t.relationships[0].target_id == design_id
+        assert after is .Some(t) && t.relationships[0].relation == RelationType.Blocks
+        assert after is .Some(t) && t.updated_at == now
+        // Re-bonding the same template reuses the instance and does not
+        // duplicate the edge.
+        let again = mops_bond(ws, "bk-target", "mops-slice", ["area=core"], now + 1)?
+        assert again.contains("\"already_wired\":[{\"node\":\"\",\"task_id\":\"${design_id}\"}]")
+        let store3 = mops_db_open(ws)?
+        let still = mops_get_task(store3, "bk-target")
+        bdb_close_quiet(move store3)
+        assert still is .Some(t) && t.relationships.len() == 1
+        // Bonding design onto itself is a self-loop: refused as a cycle.
+        let cyclic = try {
+            let _ = mops_bond(ws, design_id.clone(), "mops-slice", ["area=core"], now + 2)?
+            false
+        } catch {
+            _ => true
+        }
+        assert cyclic
+        // A missing target is refused before any write.
+        let missing = try {
+            let _ = mops_bond(ws, "bk-ghost", "mops-slice", ["area=core"], now)?
+            false
+        } catch {
+            _ => true
+        }
+        assert missing
+    }
+}
+
+test "mops: squash collapses an instance, preserves history and remembers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-squash-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 1000
+        let _ = mol_register_template(ws, mops_test_source())?
+        let _ = mops_pour(ws, "mops-slice", ["area=core"], "k1", now)?
+        let instance_id = mops_test_first_instance_id(ws) ?? ""
+        assert instance_id != ""
+        let build_id = mops_test_task_for_node(ws, "build") ?? ""
+        let squashed = mops_squash(ws, instance_id.clone(), "Slice done", now + 10)?
+        assert squashed.contains("\"source_history_preserved\":true")
+        let design_id = mops_test_task_for_node(ws, "design") ?? ""
+        assert squashed.contains("\"task_id\":\"${build_id}\"")
+        assert squashed.contains("\"task_id\":\"${design_id}\"")
+        let summary_id = "bk-${mol_hash("squash|${instance_id}|${now + 10}")[0..8].clone()}"
+        let store = mops_db_open(ws)?
+        let summary = mops_get_task(store, summary_id.clone())
+        // History preserved: the tombstoned node's revisions stay readable.
+        let revs = bdb_revisions(store, build_id.clone()) catch { _ => Vec.new<u64>() }
+        let node_gone = mops_get_task(store, build_id.clone())
+        bdb_close_quiet(move store)
+        assert summary is .Some(t) && t.title == "Slice done"
+        assert summary is .Some(t) && t.labels.contains("squash")
+        assert summary is .Some(t) && t.labels.contains(instance_id.clone())
+        assert node_gone is .None
+        assert revs.len() >= 1
+        // One insight landed in the workspace memory.
+        let mems = match mem_all(ws) {
+            .Ok(v) => v
+            .Err(_) => Vec.new<mem_Memory>()
+        }
+        assert mems.len() == 1
+        assert mems[0].text.contains("squashed into")
+        // The instance left the registry; squash again refuses.
+        assert mol_ledger_load(ws)?.instances.len() == 0
+        assert mol_provenance_of_task(ws, build_id.clone())?.contains("\"found\":true")
+        let again = try {
+            let _ = mops_squash(ws, instance_id.clone(), "Again", now + 20)?
+            false
+        } catch {
+            _ => true
+        }
+        assert again
+    }
+}

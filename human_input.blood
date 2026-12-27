@@ -1,0 +1,484 @@
+namespace bloodbankai
+
+// ── human-friendly CLI input parsing ──────────────────────────────────────
+//
+// Operators type what they mean: `high`, `P2`, `--bug`, `b835`, `bk-b83`.
+// These helpers turn that into domain values, and when they cannot, they say
+// what to type instead (matching candidates, did-you-mean, the exact command
+// to run). Every refusal is plain text a human can act on.
+//
+// All helpers carry the `hin_` prefix; nothing here touches the store, the
+// filesystem, or the clock — the whole module is pure.
+
+/// Parse a human priority into the numeric priority stored on a `Task`.
+///
+/// Accepts `P0`..`P4` (any case), `urgent`/`critical` (=0), `high` (=1),
+/// `medium`/`normal` (=2), `low` (=3), `backlog` (=4), and a bare number
+/// `0`..`5`. Surrounding whitespace is ignored.
+pub fn hin_parse_priority(raw: str) -> Result<i64, str> {
+    let low = std.text.lower(raw.trim())
+    match low.clone() {
+        "p0" | "urgent" | "critical" | "0" => .Ok(0)
+        "p1" | "high" | "1" => .Ok(1)
+        "p2" | "medium" | "normal" | "2" => .Ok(2)
+        "p3" | "low" | "3" => .Ok(3)
+        "p4" | "backlog" | "4" => .Ok(4)
+        "5" => .Ok(5)
+        _ => .Err(hin_priority_error(raw))
+    }
+}
+
+/// The refusal for a priority nobody can parse.
+fn hin_priority_error(raw: str) -> str {
+    "cannot parse priority \"${raw}\"\n\nhint: use p0..p4 (or urgent/critical, high, medium/normal, low, backlog), or a bare number 0..5 — e.g. `bloodbankai create \"...\" --priority high`"
+}
+
+/// Map a `--kind` style flag to its `TaskKind`.
+///
+/// Unknown flags answer `.None` so the caller keeps its own error message.
+pub fn hin_parse_kind_flag(flag: str) -> Option<TaskKind> {
+    let low = std.text.lower(flag.trim())
+    match low {
+        "--bug" => .Some(TaskKind.Bug)
+        "--feature" => .Some(TaskKind.Feature)
+        "--epic" => .Some(TaskKind.Epic)
+        "--wisp" => .Some(TaskKind.Wisp)
+        "--gate" => .Some(TaskKind.Gate)
+        "--chore" => .Some(TaskKind.Chore)
+        "--decision" => .Some(TaskKind.Decision)
+        "--task" => .Some(TaskKind.DefaultTask)
+        _ => .None
+    }
+}
+
+/// Drop a leading `bk-` so a bare `b835` can match `bk-b835`.
+fn hin_strip_bk(candidate: str) -> str {
+    if candidate.starts_with("bk-") {
+        let n = candidate.len()
+        return candidate[3..n].clone()
+    }
+    candidate.clone()
+}
+
+/// Levenshtein distance between two strings, in bytes (ASCII task ids).
+fn hin_levenshtein(a: str, b: str) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0 {
+        return lb
+    }
+    if lb == 0 {
+        return la
+    }
+    let prev = Vec.new<u64>()
+    let j0: u64 = 0
+    while j0 <= lb {
+        prev.push(j0)
+        j0 += 1
+    }
+    let i: u64 = 1
+    while i <= la {
+        let cur = Vec.new<u64>()
+        cur.push(i)
+        let ca = a.byte(i - 1)
+        let jj: u64 = 1
+        while jj <= lb {
+            let cb = b.byte(jj - 1)
+            let cost: u64 = if ca == cb { 0 } else { 1 }
+            let del = prev[jj] + 1
+            let ins = cur[jj - 1] + 1
+            let sub = prev[jj - 1] + cost
+            let best = del
+            if ins < best {
+                best = ins
+            }
+            if sub < best {
+                best = sub
+            }
+            cur.push(best)
+            jj += 1
+        }
+        prev = cur
+        i += 1
+    }
+    prev[lb]
+}
+
+/// The closest candidates to `needle`, nearest first, at most three.
+fn hin_suggestions(needle: str, candidates: Vec<str>) -> Vec<str> {
+    let low = std.text.lower(needle.trim())
+    let out = Vec.new<str>()
+    if low.is_empty() {
+        return out
+    }
+    let dists = Vec.new<u64>()
+    let names = Vec.new<str>()
+    let i: u64 = 0
+    while i < candidates.len() {
+        let c = candidates[i].clone()
+        let lc = std.text.lower(c.clone())
+        let d = hin_levenshtein(low.clone(), lc.clone())
+        let close = d <= 3 || lc.contains(low.clone()) || low.contains(lc.clone())
+        if close {
+            dists.push(d)
+            names.push(c)
+        }
+        i += 1
+    }
+    // Stable insertion sort by distance (no index writes, no Ordering dep).
+    let sd = Vec.new<u64>()
+    let sn = Vec.new<str>()
+    let m: u64 = 0
+    while m < dists.len() {
+        let d = dists[m]
+        let c = names[m].clone()
+        let nd = Vec.new<u64>()
+        let nnames = Vec.new<str>()
+        let placed = false
+        let k: u64 = 0
+        while k < sd.len() {
+            if !placed && d < sd[k] {
+                nd.push(d)
+                nnames.push(c.clone())
+                placed = true
+            }
+            nd.push(sd[k])
+            nnames.push(sn[k].clone())
+            k += 1
+        }
+        if !placed {
+            nd.push(d)
+            nnames.push(c.clone())
+        }
+        sd = nd
+        sn = nnames
+        m += 1
+    }
+    let t: u64 = 0
+    while t < sn.len() && t < 3 {
+        out.push(sn[t].clone())
+        t += 1
+    }
+    out
+}
+
+/// The refusal for a prefix that names more than one task.
+fn hin_ambiguous(needle: str, matches: Vec<str>) -> str {
+    let n = matches.len()
+    let ids = std.text.join(matches, ", ")
+    "ambiguous prefix \"${needle}\" matches ${n} tasks: ${ids}\n\nhint: type more characters to pick one"
+}
+
+/// Resolve a task id the way Git resolves a short sha.
+///
+/// Order: exact match, then unique prefix match, then a bk-stripped prefix
+/// match (`b835` -> `bk-b835`). An ambiguous prefix is refused with every
+/// matching candidate; a miss is refused with did-you-mean suggestions.
+pub fn hin_resolve_prefix(needle: str, candidates: Vec<str>) -> Result<str, str> {
+    let raw = needle.trim().clone()
+    let low = std.text.lower(raw.clone())
+    if low.is_empty() {
+        return .Err("empty task id\n\nhint: pass a task id or a unique prefix — e.g. `bloodbankai show b835`".clone())
+    }
+    // 1. exact match.
+    let i: u64 = 0
+    while i < candidates.len() {
+        let c = candidates[i].clone()
+        if std.text.lower(c.clone()) == low {
+            return .Ok(c)
+        }
+        i += 1
+    }
+    // 2. unique prefix match.
+    let direct = Vec.new<str>()
+    let j: u64 = 0
+    while j < candidates.len() {
+        let c = candidates[j].clone()
+        if std.text.lower(c.clone()).starts_with(low.clone()) {
+            direct.push(c)
+        }
+        j += 1
+    }
+    if direct.len() == 1 {
+        return .Ok(direct[0].clone())
+    }
+    if direct.len() > 1 {
+        return .Err(hin_ambiguous(raw.clone(), direct))
+    }
+    // 3. bk-stripped prefix match (`b835` -> `bk-b835`).
+    let stripped = Vec.new<str>()
+    let k: u64 = 0
+    while k < candidates.len() {
+        let c = candidates[k].clone()
+        let bare = std.text.lower(hin_strip_bk(c.clone()))
+        if bare.starts_with(low.clone()) {
+            stripped.push(c)
+        }
+        k += 1
+    }
+    if stripped.len() == 1 {
+        return .Ok(stripped[0].clone())
+    }
+    if stripped.len() > 1 {
+        return .Err(hin_ambiguous(raw.clone(), stripped))
+    }
+    .Err(hin_format_not_found("task", raw, candidates))
+}
+
+/// A "nothing matched" message with did-you-mean suggestions.
+pub fn hin_format_not_found(kind: str, needle: str, candidates: Vec<str>) -> str {
+    let base = "no ${kind} matches \"${needle}\""
+    let sugs = hin_suggestions(needle.clone(), candidates)
+    if sugs.is_empty() {
+        return "${base}\n\nhint: run `bloodbankai list` to see every ${kind}"
+    }
+    let joined = std.text.join(sugs, ", ")
+    "${base}\n\nhint: did you mean ${joined}? run `bloodbankai list` to see every ${kind}"
+}
+
+/// A "this task is blocked" message that names the blocker and the command
+/// that inspects it.
+pub fn hin_format_blocked(task_id: str, blocker_ids: Vec<str>) -> str {
+    if blocker_ids.is_empty() {
+        return "${task_id} is blocked, but no blocker ids were recorded\n\nhint: run `bloodbankai show ${task_id}` to inspect its relationships"
+    }
+    let n = blocker_ids.len()
+    let plural = if n == 1 { "task".clone() } else { "tasks".clone() }
+    let ids = std.text.join(blocker_ids.clone(), ", ")
+    let first = blocker_ids[0].clone()
+    "${task_id} is blocked by ${n} ${plural}: ${ids}\n\nhint: inspect a blocker with `bloodbankai show <blocker>` — start with `bloodbankai show ${first}`"
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────
+
+/// A test-local `Vec<str>` from an array literal.
+fn hin_test_ids(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+test "hin_parse_priority accepts levels, names, and bare numbers" {
+    match hin_parse_priority("P0") {
+        .Ok(v) => assert v == 0,
+        _ => assert false
+    }
+    match hin_parse_priority("p1") {
+        .Ok(v) => assert v == 1,
+        _ => assert false
+    }
+    match hin_parse_priority("P2") {
+        .Ok(v) => assert v == 2,
+        _ => assert false
+    }
+    match hin_parse_priority("p3") {
+        .Ok(v) => assert v == 3,
+        _ => assert false
+    }
+    match hin_parse_priority("P4") {
+        .Ok(v) => assert v == 4,
+        _ => assert false
+    }
+    match hin_parse_priority("urgent") {
+        .Ok(v) => assert v == 0,
+        _ => assert false
+    }
+    match hin_parse_priority("CRITICAL") {
+        .Ok(v) => assert v == 0,
+        _ => assert false
+    }
+    match hin_parse_priority("high") {
+        .Ok(v) => assert v == 1,
+        _ => assert false
+    }
+    match hin_parse_priority("medium") {
+        .Ok(v) => assert v == 2,
+        _ => assert false
+    }
+    match hin_parse_priority("normal") {
+        .Ok(v) => assert v == 2,
+        _ => assert false
+    }
+    match hin_parse_priority("low") {
+        .Ok(v) => assert v == 3,
+        _ => assert false
+    }
+    match hin_parse_priority("backlog") {
+        .Ok(v) => assert v == 4,
+        _ => assert false
+    }
+    match hin_parse_priority("  High  ") {
+        .Ok(v) => assert v == 1,
+        _ => assert false
+    }
+    match hin_parse_priority("0") {
+        .Ok(v) => assert v == 0,
+        _ => assert false
+    }
+    match hin_parse_priority("3") {
+        .Ok(v) => assert v == 3,
+        _ => assert false
+    }
+    match hin_parse_priority("5") {
+        .Ok(v) => assert v == 5,
+        _ => assert false
+    }
+}
+
+test "hin_parse_priority refuses junk with an actionable hint" {
+    match hin_parse_priority("soonish") {
+        .Err(msg) => {
+            assert msg.contains("priority")
+            assert msg.contains("hint:")
+            assert msg.contains("p0")
+        }
+        _ => assert false
+    }
+    match hin_parse_priority("") {
+        .Err(msg) => assert msg.contains("hint:"),
+        _ => assert false
+    }
+    match hin_parse_priority("p9") {
+        .Err(msg) => assert msg.contains("soonish".clone()) || msg.contains("p9"),
+        _ => assert false
+    }
+}
+
+test "hin_parse_kind_flag maps every kind flag" {
+    let cases = ["bug", "feature", "epic", "wisp", "gate", "chore", "decision", "task"]
+    let i: u64 = 0
+    while i < cases.len() {
+        let name = cases[i].clone()
+        let flag = "--${name}"
+        match hin_parse_kind_flag(flag) {
+            .Some(k) => assert task_kind_name(k) == name,
+            .None => assert false
+        }
+        i += 1
+    }
+    assert hin_parse_kind_flag("--nope").is_none()
+    assert hin_parse_kind_flag("").is_none()
+    assert hin_parse_kind_flag("bug").is_none()
+    match hin_parse_kind_flag("  --BUG  ") {
+        .Some(k) => assert task_kind_name(k) == "bug",
+        _ => assert false
+    }
+}
+
+test "hin_resolve_prefix takes exact, then unique prefix, then bk-stripped" {
+    let ids = hin_test_ids(["bk-b835", "bk-b899", "bk-c001", "bk-deadbeef"])
+    match hin_resolve_prefix("bk-b899", ids.clone()) {
+        .Ok(hit) => assert hit == "bk-b899",
+        _ => assert false
+    }
+    match hin_resolve_prefix("bk-c", ids.clone()) {
+        .Ok(hit) => assert hit == "bk-c001",
+        _ => assert false
+    }
+    match hin_resolve_prefix("b835", ids.clone()) {
+        .Ok(hit) => assert hit == "bk-b835",
+        _ => assert false
+    }
+    match hin_resolve_prefix("  b835  ", ids.clone()) {
+        .Ok(hit) => assert hit == "bk-b835",
+        _ => assert false
+    }
+    match hin_resolve_prefix("dead", ids.clone()) {
+        .Ok(hit) => assert hit == "bk-deadbeef",
+        _ => assert false
+    }
+    match hin_resolve_prefix("BK-B899", ids.clone()) {
+        .Ok(hit) => assert hit == "bk-b899",
+        _ => assert false
+    }
+}
+
+test "hin_resolve_prefix refuses ambiguous prefixes naming the matches" {
+    let ids = hin_test_ids(["bk-b835", "bk-b899", "bk-c001"])
+    match hin_resolve_prefix("bk-b8", ids.clone()) {
+        .Err(msg) => {
+            assert msg.contains("ambiguous")
+            assert msg.contains("bk-b835")
+            assert msg.contains("bk-b899")
+            assert msg.contains("2")
+            assert msg.contains("hint:")
+        }
+        _ => assert false
+    }
+    match hin_resolve_prefix("b", hin_test_ids(["bk-b1", "bk-b2"])) {
+        .Err(msg) => {
+            assert msg.contains("ambiguous")
+            assert msg.contains("bk-b1")
+            assert msg.contains("bk-b2")
+        }
+        _ => assert false
+    }
+}
+
+test "hin_resolve_prefix misses suggest the closest candidates" {
+    let ids = hin_test_ids(["bk-b835", "bk-b899", "bk-c001"])
+    match hin_resolve_prefix("bk-b836", ids.clone()) {
+        .Err(msg) => {
+            assert msg.contains("no task matches")
+            assert msg.contains("bk-b836")
+            assert msg.contains("did you mean")
+            assert msg.contains("bk-b835")
+        }
+        _ => assert false
+    }
+    match hin_resolve_prefix("zzzzzzzzzzzz", ids.clone()) {
+        .Err(msg) => {
+            assert msg.contains("no task matches")
+            assert !msg.contains("did you mean")
+            assert msg.contains("bloodbankai list")
+        }
+        _ => assert false
+    }
+    match hin_resolve_prefix("   ", ids.clone()) {
+        .Err(msg) => {
+            assert msg.contains("empty task id")
+            assert msg.contains("hint:")
+        }
+        _ => assert false
+    }
+    match hin_resolve_prefix("b8", Vec.new<str>()) {
+        .Err(msg) => assert msg.contains("no task matches"),
+        _ => assert false
+    }
+}
+
+test "hin_format_not_found names the kind and the suggestions" {
+    let ids = hin_test_ids(["bk-b835", "bk-b899"])
+    let msg = hin_format_not_found("bug", "bk-b836", ids.clone())
+    assert msg.contains("bug")
+    assert msg.contains("bk-b836")
+    assert msg.contains("did you mean")
+    assert msg.contains("bk-b835")
+    assert msg.contains("bloodbankai list")
+    let bare = hin_format_not_found("epic", "qqqqqqqq", ids)
+    assert bare.contains("epic")
+    assert bare.contains("qqqqqqqq")
+    assert !bare.contains("did you mean")
+    assert bare.contains("bloodbankai list")
+}
+
+test "hin_format_blocked names the blockers and the show command" {
+    let one = hin_format_blocked("bk-b835", hin_test_ids(["bk-c001"]))
+    assert one.contains("bk-b835")
+    assert one.contains("blocked")
+    assert one.contains("bk-c001")
+    assert one.contains("bloodbankai show <blocker>")
+    assert one.contains("bloodbankai show bk-c001")
+    assert !one.contains("tasks:")
+    let two = hin_format_blocked("bk-b835", hin_test_ids(["bk-c001", "bk-c002"]))
+    assert two.contains("2 tasks")
+    assert two.contains("bk-c001, bk-c002")
+    assert two.contains("bloodbankai show bk-c001")
+    let none = hin_format_blocked("bk-b835", Vec.new<str>())
+    assert none.contains("no blocker ids")
+    assert none.contains("bloodbankai show bk-b835")
+}

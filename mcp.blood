@@ -1,0 +1,2270 @@
+namespace bloodbankai
+
+// BloodBankai port of Bankai's MCP + resident-service seam:
+//   bankai/src/bankai/mcp.gleam
+//   bankai/src/bankai/mcp_catalog.gleam
+//   bankai/src/bankai/service_protocol.gleam
+//   bankai/src/bankai/service_auth.gleam
+//   bankai/src/bankai/platform_profile.gleam
+//   bankai/src/bankai/durable_export.gleam
+//
+// DELIBERATE DEVIATIONS from the Gleam originals:
+//
+//   1. No FFI and no transport here. Bankai's MCP stdio loop calls an Erlang
+//      `read_line`, tools/call reaches the daemon over a UNIX socket, service
+//      auth reads its secret through `bankai_service_auth_ffi`, the platform
+//      profile uses `simplifile`, and durable export calls the Mnesia
+//      changefeed FFI. None of that exists in this package, so each seam is
+//      ported as *data*: `bmcp_handle_message` returns a `BmcpAction` (reply
+//      text, or a call the transport must dispatch), `bmcp_service_route`
+//      returns a `BmcpRoute`, and the four file-touching verbs take explicit
+//      paths. Same policy, no faked transport.
+//   2. Authorization reuses `bloodunison.auth_required_scope` /
+//      `auth_authorize_scopes` over paths, so scope policy has one owner.
+//      `aarondb/auth`'s `Capability`/`Token` types are replaced by the
+//      `BmcpAccess` enum plus that path vocabulary; the subsumption lattice is
+//      bloodunison's (rank 0 / 2 / 3), not a second one.
+//   3. Capability tokens carry a keyed SHA-256 MAC over the claims
+//      (`bloodunison.hash_str`), not HMAC-SHA256 over a base64 payload: this
+//      package has no `@external` crypto and `std.crypto`'s MAC surface is
+//      unaudited upstream. Provenance-first still holds — the token is
+//      MAC-signed, expiring, issuer-checked, and the secret never leaves the
+//      workspace file — but the primitive is a keyed digest, named as such.
+//      Token ids are caller-supplied entropy instead of RNG output, so minting
+//      is pure and testable.
+//   4. `handle_line(workspace, line, dispatch)` becomes two pure steps:
+//      `bmcp_service_route` (decode + authorize, returning data) and
+//      `bmcp_service_reply` (render the response for whatever the dispatcher
+//      returned). Data over function: no closure parameter, and the domain
+//      handler still never sees a credential.
+//   5. `socket_wire.trim_valid`'s UTF-8 guard (bk-4d82) is unreachable here:
+//      a Blood `str` is validated UTF-8 by construction, and the JSON scanner
+//      skips leading whitespace itself, so nothing calls `trim`.
+//   6. JSON is read with one byte scanner in this file rather than
+//      `std.json.decode<T>`: MCP and profile lines arrive from models and from
+//      operator files, and the reply must say *what* was malformed instead of
+//      collapsing into one `std.json.Bad`.
+//   7. The Mnesia changefeed watermark is a caller-supplied `i64` high-water
+//      mark, and the exported offset lives in `.bankai/exported-offset`. The
+//      watermark-before-snapshot contract survives as the shape of the call:
+//      `bmcp_export_publish` receives an already-rendered body, so the caller
+//      must have captured the watermark before reading it.
+//   8. `platform_profile` keeps Bankai's declared authority vocabulary
+//      (`bankai-mnesia`, `aarondb-changefeed`, `jsonl`) verbatim: a profile is
+//      a contract between an operator's file and a daemon's expectations, and
+//      silently accepting a different spelling is exactly the failure the
+//      schema_version gate exists to prevent.
+
+// ── the module's one error ──────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct BmcpError {
+    pub message: str,
+}
+
+pub fn bmcp_error(message: str) -> BmcpError {
+    BmcpError { message: message.clone() }
+}
+
+pub fn bmcp_error_message(e: BmcpError) -> str {
+    e.message.clone()
+}
+
+// ── a small JSON tree + scanner ─────────────────────────────────────────────
+
+pub enum BmcpJson {
+    JStr(str)
+    JInt(i64)
+    JBool(bool)
+    JNull
+    JOther
+    JArr(Vec<BmcpJson>)
+    JObj(Vec<BmcpMember>)
+}
+
+pub struct BmcpMember {
+    pub name: str
+    pub value: BmcpJson,
+}
+
+pub struct BmcpParsed {
+    pub value: BmcpJson,
+    pub next: u64,
+}
+
+pub fn bmcp_is_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+pub fn bmcp_skip_ws(s: str, i: u64) -> u64 {
+    let j = i
+    while j < s.len() && bmcp_is_ws(s.byte(j)) {
+        j += 1
+    }
+    j
+}
+
+pub fn bmcp_hex_digit(c: u8) -> i64 {
+    if c >= 48 && c <= 57 {
+        (c - 48).to_i64()
+    } else if c >= 97 && c <= 102 {
+        (c - 97).to_i64() + 10
+    } else if c >= 65 && c <= 70 {
+        (c - 65).to_i64() + 10
+    } else {
+        -1
+    }
+}
+
+/// The codepoint of a four-digit \u escape.
+pub fn bmcp_hex4(s: str, i: u64) -> u64 {
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < 4 {
+        let d = bmcp_hex_digit(s.byte(i + k))
+        let dv = if d < 0 { 0 } else { d.to_u64() }
+        v = v * 16 + dv
+        k += 1
+    }
+    v
+}
+
+/// Append one codepoint as UTF-8 bytes.
+pub fn bmcp_push_codepoint(mut out: std.bytes.Bytes, cp: u64) -> () {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 + cp / 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 + cp / 4096).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else {
+        out.push_byte((240 + cp / 262144).to_u8())
+        out.push_byte((128 + (cp / 4096) % 64).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
+pub fn bmcp_parse_string(s: str, i: u64) -> Result<BmcpParsed, BmcpError> {
+    let out = std.bytes.Bytes.new()
+    let j = i + 1
+    let closed = false
+    let bad = ""
+    while j < s.len() && !closed {
+        let c = s.byte(j)
+        if c == 34 {
+            closed = true
+        } else if c == 92 {
+            j += 1
+            if j >= s.len() {
+                bad = "unterminated escape in json string"
+                closed = true
+            } else {
+                let e = s.byte(j)
+                j += 1
+                if e == 117 {
+                    if j + 4 > s.len() {
+                        bad = "truncated unicode escape in json string"
+                        closed = true
+                    } else {
+                        let cp = bmcp_hex4(s, j)
+                        j += 4
+                        bmcp_push_codepoint(mut out, cp)
+                    }
+                } else if e == 110 {
+                    out.push_byte(10)
+                } else if e == 114 {
+                    out.push_byte(13)
+                } else if e == 116 {
+                    out.push_byte(9)
+                } else if e == 98 {
+                    out.push_byte(8)
+                } else if e == 102 {
+                    out.push_byte(12)
+                } else {
+                    out.push_byte(e)
+                }
+            }
+        } else {
+            out.push_byte(c)
+            j += 1
+        }
+    }
+    if bad != "" {
+        return .Err(bmcp_error(bad.clone()))
+    }
+    if !closed {
+        return .Err(bmcp_error("unterminated json string"))
+    }
+    let text = out.to_str() catch {
+        std.Malformed { .. } => return .Err(bmcp_error("invalid utf-8 in json string"))
+    }
+    .Ok(BmcpParsed { value: BmcpJson.JStr(text.clone()), next: j + 1 })
+}
+
+/// Numbers are signed integers here (ids, codes, offsets). A fraction or an
+/// exponent is carried as JOther, not guessed at: no caller in this file has a
+/// use for a float, and rounding one into an i64 would be a silent lie.
+pub fn bmcp_parse_number(s: str, i: u64) -> Result<BmcpParsed, BmcpError> {
+    let j = i
+    let neg = false
+    if j < s.len() && s.byte(j) == 45 {
+        neg = true
+        j += 1
+    }
+    let start = j
+    let value: i64 = 0
+    while j < s.len() && s.byte(j) >= 48 && s.byte(j) <= 57 {
+        value = value * 10 + (s.byte(j) - 48).to_i64()
+        j += 1
+    }
+    if j == start {
+        return .Err(bmcp_error("bad json number"))
+    }
+    let fractional = j < s.len() && (s.byte(j) == 46 || s.byte(j) == 101 || s.byte(j) == 69)
+    if fractional {
+        let k = j
+        while k < s.len() && (s.byte(k) == 46 || s.byte(k) == 101 || s.byte(k) == 69 || s.byte(k) == 43 || s.byte(k) == 45 || (s.byte(k) >= 48 && s.byte(k) <= 57)) {
+            k += 1
+        }
+        return .Ok(BmcpParsed { value: BmcpJson.JOther, next: k })
+    }
+    let n = if neg { 0 - value } else { value }
+    .Ok(BmcpParsed { value: BmcpJson.JInt(n), next: j })
+}
+
+pub fn bmcp_parse_array(s: str, i: u64) -> Result<BmcpParsed, BmcpError> {
+    let items = Vec.new<BmcpJson>()
+    let pos = i + 1
+    let close_at = i + 1
+    let done = false
+    let err = ""
+    while !done && err == "" {
+        let q = bmcp_skip_ws(s, pos)
+        if q >= s.len() {
+            err = "unexpected end of json array"
+        } else if s.byte(q) == 93 {
+            done = true
+            close_at = q + 1
+        } else {
+            match bmcp_parse_value(s, q) {
+                .Ok(item) => {
+                    items.push(item.value.clone())
+                    let after = bmcp_skip_ws(s, item.next)
+                    if after >= s.len() {
+                        err = "unexpected end of json array"
+                    } else if s.byte(after) == 44 {
+                        pos = after + 1
+                    } else if s.byte(after) == 93 {
+                        done = true
+                        close_at = after + 1
+                    } else {
+                        err = "expected comma or end bracket in json array"
+                    }
+                }
+                .Err(failure) => {
+                    err = failure.message.clone()
+                }
+            }
+        }
+    }
+    if err != "" {
+        return .Err(bmcp_error(err.clone()))
+    }
+    .Ok(BmcpParsed { value: BmcpJson.JArr(items), next: close_at })
+}
+
+pub fn bmcp_parse_object(s: str, i: u64) -> Result<BmcpParsed, BmcpError> {
+    let members = Vec.new<BmcpMember>()
+    let pos = i + 1
+    let close_at = i + 1
+    let done = false
+    let err = ""
+    while !done && err == "" {
+        let q = bmcp_skip_ws(s, pos)
+        if q >= s.len() {
+            err = "unexpected end of json object"
+        } else if s.byte(q) == 125 {
+            done = true
+            close_at = q + 1
+        } else {
+            match bmcp_parse_string(s, q) {
+                .Ok(key) => {
+                    match bmcp_as_str(key.value.clone()) {
+                        .Some(name) => {
+                            let colon = bmcp_skip_ws(s, key.next)
+                            if colon >= s.len() || s.byte(colon) != 58 {
+                                err = "expected colon after a json field name"
+                            } else {
+                                match bmcp_parse_value(s, colon + 1) {
+                                    .Ok(found) => {
+                                        let after = bmcp_skip_ws(s, found.next)
+                                        members.push(BmcpMember { name: name.clone(), value: found.value.clone() })
+                                        if after >= s.len() {
+                                            err = "unexpected end of json object"
+                                        } else if s.byte(after) == 44 {
+                                            pos = after + 1
+                                        } else if s.byte(after) == 125 {
+                                            done = true
+                                            close_at = after + 1
+                                        } else {
+                                            err = "expected comma or closing brace in json object"
+                                        }
+                                    }
+                                    .Err(failure) => {
+                                        err = failure.message.clone()
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            err = "json object key must be a string"
+                        }
+                    }
+                }
+                .Err(failure) => {
+                    err = failure.message.clone()
+                }
+            }
+        }
+    }
+    if err != "" {
+        return .Err(bmcp_error(err.clone()))
+    }
+    .Ok(BmcpParsed { value: BmcpJson.JObj(members), next: close_at })
+}
+
+pub fn bmcp_parse_value(s: str, i: u64) -> Result<BmcpParsed, BmcpError> {
+    let p = bmcp_skip_ws(s, i)
+    if p >= s.len() {
+        return .Err(bmcp_error("unexpected end of json input"))
+    }
+    let c = s.byte(p)
+    if c == 34 {
+        return bmcp_parse_string(s, p)
+    }
+    if c == 123 {
+        return bmcp_parse_object(s, p)
+    }
+    if c == 91 {
+        return bmcp_parse_array(s, p)
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        return bmcp_parse_number(s, p)
+    }
+    if c == 116 && p + 4 <= s.len() && s.byte(p + 1) == 114 && s.byte(p + 2) == 117 && s.byte(p + 3) == 101 {
+        return .Ok(BmcpParsed { value: BmcpJson.JBool(true), next: p + 4 })
+    }
+    if c == 102 && p + 5 <= s.len() && s.byte(p + 1) == 97 && s.byte(p + 2) == 108 && s.byte(p + 3) == 115 && s.byte(p + 4) == 101 {
+        return .Ok(BmcpParsed { value: BmcpJson.JBool(false), next: p + 5 })
+    }
+    if c == 110 && p + 4 <= s.len() && s.byte(p + 1) == 117 && s.byte(p + 2) == 108 && s.byte(p + 3) == 108 {
+        return .Ok(BmcpParsed { value: BmcpJson.JNull, next: p + 4 })
+    }
+    .Err(bmcp_error("unexpected byte in json value"))
+}
+
+/// Parse one whole JSON document. Trailing bytes are an error: an MCP line
+/// carries exactly one message, and half-read input must not look accepted.
+pub fn bmcp_parse_json(text: str) -> Result<BmcpJson, BmcpError> {
+    let parsed = bmcp_parse_value(text, 0)?
+    let end = bmcp_skip_ws(text, parsed.next)
+    if end != text.len() {
+        return .Err(bmcp_error("trailing bytes after json value"))
+    }
+    .Ok(parsed.value.clone())
+}
+
+// ── tree accessors ──────────────────────────────────────────────────────────
+
+pub fn bmcp_as_str(value: BmcpJson) -> Option<str> {
+    match value {
+        BmcpJson.JStr(text) => .Some(text.clone())
+        _ => .None
+    }
+}
+
+pub fn bmcp_as_i64(value: BmcpJson) -> Option<i64> {
+    match value {
+        BmcpJson.JInt(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn bmcp_member_of(value: BmcpJson, name: str) -> Option<BmcpJson> {
+    match value {
+        BmcpJson.JObj(members) => {
+            let i: u64 = 0
+            while i < members.len() {
+                if members[i].name == name {
+                    return .Some(members[i].value.clone())
+                }
+                i += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn bmcp_obj_str(value: BmcpJson, name: str) -> Option<str> {
+    match bmcp_member_of(value.clone(), name) {
+        .Some(found) => bmcp_as_str(found.clone())
+        .None => .None
+    }
+}
+
+pub fn bmcp_obj_i64(value: BmcpJson, name: str) -> Option<i64> {
+    match bmcp_member_of(value.clone(), name) {
+        .Some(found) => bmcp_as_i64(found.clone())
+        .None => .None
+    }
+}
+
+pub fn bmcp_obj_field(value: BmcpJson, name: str) -> Option<BmcpJson> {
+    bmcp_member_of(value, name)
+}
+
+/// The string elements of an array member, in order. A non-string element is
+/// dropped rather than coerced: an MCP `arguments.args` element that is not a
+/// string never was an argument.
+pub fn bmcp_obj_strs(value: BmcpJson, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match bmcp_member_of(value, name) {
+        .None => out.clone()
+        .Some(found) => {
+            match found {
+                BmcpJson.JArr(items) => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        match bmcp_as_str(items[i].clone()) {
+                            .Some(text) => out.push(text.clone())
+                            .None => {}
+                        }
+                        i += 1
+                    }
+                    out.clone()
+                }
+                _ => out.clone()
+            }
+        }
+    }
+}
+
+// ── JSON writing ────────────────────────────────────────────────────────────
+
+pub fn bmcp_hex_nibble(n: u8) -> u8 {
+    if n < 10 {
+        48 + n
+    } else {
+        87 + n
+    }
+}
+
+pub fn bmcp_hex_byte(c: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(bmcp_hex_nibble(c / 16))
+    out.push_byte(bmcp_hex_nibble(c % 16))
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+/// One JSON string literal, quotes included, with C0 controls escaped.
+pub fn bmcp_json_quote(s: str) -> Result<str, BmcpError> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            out.push_str(bmcp_hex_byte(c))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+    let text = out.to_str() catch {
+        std.Malformed { .. } => return .Err(bmcp_error("json quote produced invalid utf-8"))
+    }
+    .Ok(text.clone())
+}
+
+/// A JSON object from already-encoded `"key":<value>` members.
+pub fn bmcp_json_object(parts: Vec<str>) -> str {
+    let body = std.text.join(parts, ",")
+    "{${body}}"
+}
+
+// ── MCP tool catalog (bankai/mcp_catalog.gleam) ─────────────────────────────
+
+@derive(Eq)
+pub struct BmcpTool {
+    pub name: str,
+    pub description: str,
+}
+
+/// The catalog as one tab-separated table: the tool name, a tab, the sentence
+/// the protocol serves. A table is data; sixty `json.object([...])` calls are
+/// sixty chances to typo a key.
+pub fn bmcp_catalog_lines() -> Vec<str> {
+    let lines = Vec.new<str>()
+    lines.push("ready\tQuery readiness or explanations with shared filters/sort/page options. Add --explain for data-shaped reasons or --claim to atomically claim.")
+    lines.push("list\tQuery current tasks with status/kind/priority/assignee/label/date/sort/page filters; --compact selects a brief projection.")
+    lines.push("count\tCount tasks matching the same structured query options.")
+    lines.push("blocked\tQuery blocked tasks with the same structured options.")
+    lines.push("show\tShow a task by id. args: [\"bk-xxxx\"].")
+    lines.push("create\tCreate a task. args: [\"title\", \"--label\", \"L\", \"--description\", \"D\"].")
+    lines.push("update\tUpdate lifecycle: status, claim, release, reopen, defer/undefer, add/remove label, priority.")
+    lines.push("batch\tAtomically apply one mutation per task. args: [\"--idempotency-key\", \"key\", \"release:bk-a\", \"priority:bk-b:5\"].")
+    lines.push("dep_list\tList typed dependency edges for a task. args: [\"bk-task\"].")
+    lines.push("dep_remove\tRemove one typed edge idempotently. args: [\"bk-task\", \"bk-target\", \"--type\", \"blocks\"].")
+    lines.push("dep_tree\tReturn a cycle-safe dependency tree for a task. args: [\"bk-task\"].")
+    lines.push("dep_traverse\tTraverse typed edges. args: [\"bk-task\", \"--direction\", \"incoming|outgoing|both\", \"--type\", \"blocks\", \"--depth\", \"2\"].")
+    lines.push("dep_graph\tExport stable JSON nodes and typed edges.")
+    lines.push("dep_check\tCheck missing targets, cycles, and duplicate edges.")
+    lines.push("doctor\tRun read-only task-store integrity diagnostics. args: [].")
+    lines.push("cluster_status\tReport local/cluster mode, transport admission, leader, quorum, ReadIndex, leases, projections, and recovery state. args: [].")
+    lines.push("platform_status\tAlias for cluster_status with transport and recovery diagnostics. args: [].")
+    lines.push("merge\tConsolidate a reviewed duplicate into a canonical task. args: [\"duplicate-id\", \"canonical-id\"].")
+    lines.push("remember\tPersist a durable insight. args: [\"insight text\"].")
+    lines.push("memories\tList persisted memories.")
+    lines.push("inspect\tInspect a task by content hash. args: [\"<hex>\"].")
+    lines.push("compact\tRetire closed tasks into the archive.")
+    lines.push("backup_list\tList all task backups in workspace. args: [].")
+    lines.push("backup_preview\tPreview divergence between backup and current store. args: [\"path\"].")
+    lines.push("backup_restore\tRestore a validated backup into Mnesia. args: [\"path\"].")
+    lines.push("backup_prune\tPrune old backups. args: [\"--keep\", \"5\"].")
+    lines.push("sync_conflicts\tList recorded replication and federation conflicts. args: [].")
+    lines.push("sync_conflict_resolve\tResolve and clear a recorded conflict. args: [\"conflict-id\"].")
+    lines.push("sync_conflict_clear\tClear all recorded replication conflicts. args: [].")
+    lines.push("sync_identity\tPrint this replica's public key for provisioning a peer. args: [].")
+    lines.push("sync_trust\tExplicitly trust a peer key. args: [\"<public-key>\", \"--expires-at\", \"NS\"].")
+    lines.push("sync_revoke\tRevoke a previously trusted replica key. args: [\"<public-key>\"].")
+    lines.push("sync_rotate\tRotate replica trust. args: [\"<old-key>\", \"<new-key>\", \"--overlap\", \"NS\", \"--expires-at\", \"NS\"].")
+    lines.push("journal_tail\tTail committed changefeed journal events. args: [\"--after\", \"0\"].")
+    lines.push("gate_satisfy\tResolve a manual gate. args: [\"gate-id\"].")
+    lines.push("gate_list\tList gates deterministically; optional --state all|open|pending.")
+    lines.push("gate_show\tShow gate evaluation, waiters, local escalation data, and audit.")
+    lines.push("gate_check\tEvaluate gate state and waiter readiness without mutation.")
+    lines.push("gate_resolve\tResolve with optional --dry-run, --actor, and --reason.")
+    lines.push("gate_fact_ingest\tVerify and atomically persist signed external fact data.")
+    lines.push("wisp_create\tCreate local-only wisp; optional --ttl seconds or --expires-at.")
+    lines.push("wisp_list\tList wisps deterministically; optional --state all|active|expired.")
+    lines.push("wisp_promote\tArchive source and promote a wisp to a normal task.")
+    lines.push("wisp_digest\tDerive a non-destructive wisp digest/squash view.")
+    lines.push("wisp_burn\tArchive canonical current head before removing a wisp.")
+    lines.push("wisp_gc\tDeterministically burn expired wisps; supports --dry-run.")
+    lines.push("wisp_archive\tList ordered wisp archive evidence.")
+    lines.push("molecule_register\tRegister immutable declarative template JSON. args: [\"<json>\"].")
+    lines.push("molecule_list\tList registered molecule templates.")
+    lines.push("molecule_show\tShow a template. args: [\"<hash>\"].")
+    lines.push("molecule_instantiate\tAtomically instantiate. args: [\"<hash>\",\"--idempotency-key\",\"key\",\"name=value\"...].")
+    lines.push("molecule_compose\tCompose two templates. args: [\"name\",\"left-hash\",\"right-hash\"].")
+    lines.push("molecule_instance\tShow instance provenance and tasks.")
+    lines.push("molecule_provenance\tShow task-to-template provenance.")
+    lines.push("molecule_progress\tDerive instance progress.")
+    lines.push("molecule_current\tList current ready instance steps.")
+    lines.push("molecule_distill\tDerive a non-destructive instance digest.")
+    lines.push("rule_register\tRegister an unapproved local rule artifact. args: [\"name\", \"source\"].")
+    lines.push("rule_list\tList local rule artifacts and approval state.")
+    lines.push("rule_show\tShow a local rule artifact. args: [\"hash\"].")
+    lines.push("rule_approve\tApprove a local rule hash. args: [\"hash\"].")
+    lines.push("rule_revoke\tRevoke local rule approval. args: [\"hash\"].")
+    lines.push("rule_eval\tEvaluate an approved rule against an immutable task view. args: [\"hash\", \"--caller\", \"name\", \"--task\", \"task-id\"].")
+    lines.push("rule_audit\tList durable local rule audit records. Optional args: [\"hash\"].")
+    lines.clone()
+}
+
+pub fn bmcp_catalog_tools() -> Vec<BmcpTool> {
+    let out = Vec.new<BmcpTool>()
+    let lines = bmcp_catalog_lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let parts = lines[i].split("\t")
+        if parts.len() >= 2 {
+            out.push(BmcpTool {
+                name: parts[0].clone(),
+                description: parts[1].clone()
+            })
+        }
+        i += 1
+    }
+    out.clone()
+}
+
+pub fn bmcp_catalog_has_tool(name: str) -> bool {
+    let tools = bmcp_catalog_tools()
+    let i: u64 = 0
+    while i < tools.len() {
+        if tools[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn bmcp_tool_json(tool: BmcpTool) -> Result<str, BmcpError> {
+    let name = bmcp_json_quote(tool.name.clone())?
+    let description = bmcp_json_quote(tool.description.clone())?
+    let schema = "{\"type\":\"object\",\"properties\":{\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[]}".clone()
+    .Ok("{\"name\":${name},\"description\":${description},\"inputSchema\":${schema}}")
+}
+
+/// The whole `tools/list` catalog as one JSON array.
+pub fn bmcp_catalog_json() -> Result<str, BmcpError> {
+    let tools = bmcp_catalog_tools()
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < tools.len() {
+        parts.push(bmcp_tool_json(tools[i].clone())?)
+        i += 1
+    }
+    let body = std.text.join(parts, ",")
+    .Ok("[${body}]")
+}
+
+// ── platform profile (bankai/platform_profile.gleam) ────────────────────────
+
+pub const bmcp_profile_filename: str = "bankai-platform.json"
+
+@derive(Eq)
+pub enum BmcpMode {
+    Local
+    Clustered
+}
+
+/// The authority vocabulary a valid profile must name. Kept as one triple of
+/// constants so the decoder and the writer can never drift apart.
+pub const bmcp_task_authority: str = "bankai-mnesia"
+
+pub const bmcp_projection_source: str = "aarondb-changefeed"
+
+pub const bmcp_interchange: str = "jsonl"
+
+@derive(Eq)
+pub struct BmcpProfile {
+    pub schema_version: i64
+    pub mode: BmcpMode
+    pub task_authority: str
+    pub projection_source: str
+    pub interchange: str
+    pub cluster_id: Option<str>
+    pub node_id: Option<str>
+}
+
+pub fn bmcp_mode_name(mode: BmcpMode) -> str {
+    match mode {
+        BmcpMode.Local => "local"
+        BmcpMode.Clustered => "clustered"
+    }
+}
+
+/// Absence selects the backwards-compatible local profile.
+pub fn bmcp_profile_default() -> BmcpProfile {
+    BmcpProfile {
+        schema_version: 1
+        mode: BmcpMode.Local
+        task_authority: bmcp_task_authority.clone()
+        projection_source: bmcp_projection_source.clone()
+        interchange: bmcp_interchange.clone()
+        cluster_id: .None
+        node_id: .None
+    }
+}
+
+pub fn bmcp_profile_path(workspace: str) -> str {
+    "${workspace}/.bankai/${bmcp_profile_filename}"
+}
+
+/// Absence of a file selects the local profile; invalid explicit configuration
+/// is an error. Silently guessing a cluster configuration is unsafe.
+pub fn bmcp_profile_load(workspace: str) -> Result<BmcpProfile, BmcpError> needs { std.sys.Fs } {
+    let path = bmcp_profile_path(workspace.clone())
+    let present = std.sys.Fs.exists(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(bmcp_error("platform profile path is unreadable"))
+    }
+    if !present {
+        return .Ok(bmcp_profile_default())
+    }
+    let contents = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err(bmcp_error("platform profile is unreadable"))
+        std.Malformed { .. } => return .Err(bmcp_error("platform profile is not utf-8"))
+    }
+    bmcp_profile_from_json(contents)
+}
+
+pub fn bmcp_profile_from_json(contents: str) -> Result<BmcpProfile, BmcpError> {
+    let parsed = match bmcp_parse_json(contents) {
+        .Ok(value) => value.clone()
+        .Err(_) => return .Err(bmcp_error("invalid Bankai platform profile"))
+    }
+    let schema_version = match bmcp_obj_i64(parsed.clone(), "schema_version") {
+        .Some(n) => n
+        .None => return .Err(bmcp_error("invalid Bankai platform profile"))
+    }
+    let mode_text = match bmcp_obj_str(parsed.clone(), "mode") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid Bankai platform profile"))
+    }
+    let task_authority = match bmcp_obj_str(parsed.clone(), "task_authority") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid Bankai platform profile"))
+    }
+    let projection_source = match bmcp_obj_str(parsed.clone(), "projection_source") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid Bankai platform profile"))
+    }
+    let interchange = match bmcp_obj_str(parsed.clone(), "interchange") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid Bankai platform profile"))
+    }
+    let cluster_id = bmcp_obj_str(parsed.clone(), "cluster_id")
+    let node_id = bmcp_obj_str(parsed, "node_id")
+    bmcp_profile_validate(
+        schema_version,
+        mode_text.clone(),
+        task_authority.clone(),
+        projection_source.clone(),
+        interchange.clone(),
+        cluster_id.clone(),
+        node_id.clone()
+    )
+}
+
+pub fn bmcp_profile_validate(
+    schema_version: i64,
+    mode_text: str,
+    task_authority: str,
+    projection_source: str,
+    interchange: str,
+    cluster_id: Option<str>,
+    node_id: Option<str>
+) -> Result<BmcpProfile, BmcpError> {
+    if schema_version != 1 {
+        return .Err(bmcp_error("unsupported platform profile schema"))
+    }
+    if task_authority != bmcp_task_authority || projection_source != bmcp_projection_source || interchange != bmcp_interchange {
+        return .Err(bmcp_error("platform profile violates Bankai authority contract"))
+    }
+    bmcp_mode_profile(mode_text, cluster_id, node_id)
+}
+
+pub fn bmcp_mode_profile(
+    mode_text: str,
+    cluster_id: Option<str>,
+    node_id: Option<str>
+) -> Result<BmcpProfile, BmcpError> {
+    if mode_text == "local" {
+        if cluster_id.is_none() && node_id.is_none() {
+            return .Ok(bmcp_profile_default())
+        }
+        return .Err(bmcp_error("local platform profile must not name a cluster"))
+    }
+    if mode_text == "clustered" {
+        let cluster = match cluster_id {
+            .Some(text) => text.clone()
+            .None => return .Err(bmcp_error("clustered platform profile requires cluster_id and node_id"))
+        }
+        let node = match node_id {
+            .Some(text) => text.clone()
+            .None => return .Err(bmcp_error("clustered platform profile requires cluster_id and node_id"))
+        }
+        if cluster == "" || node == "" {
+            return .Err(bmcp_error("clustered platform profile requires cluster_id and node_id"))
+        }
+        return .Ok(BmcpProfile {
+            schema_version: 1
+            mode: BmcpMode.Clustered
+            task_authority: bmcp_task_authority.clone()
+            projection_source: bmcp_projection_source.clone()
+            interchange: bmcp_interchange.clone()
+            cluster_id: .Some(cluster.clone())
+            node_id: .Some(node.clone())
+        })
+    }
+    .Err(bmcp_error("unknown platform profile mode"))
+}
+
+pub fn bmcp_profile_to_json(profile: BmcpProfile) -> Result<str, BmcpError> {
+    let mode = bmcp_json_quote(bmcp_mode_name(profile.mode.clone()))?
+    let authority = bmcp_json_quote(profile.task_authority.clone())?
+    let projection = bmcp_json_quote(profile.projection_source.clone())?
+    let interchange = bmcp_json_quote(profile.interchange.clone())?
+    let cluster = match profile.cluster_id {
+        .Some(text) => bmcp_json_quote(text.clone())?
+        .None => "null".clone()
+    }
+    let node = match profile.node_id {
+        .Some(text) => bmcp_json_quote(text.clone())?
+        .None => "null".clone()
+    }
+    let parts = Vec.new<str>()
+    parts.push("\"schema_version\":${profile.schema_version}")
+    parts.push("\"mode\":${mode}")
+    parts.push("\"task_authority\":${authority}")
+    parts.push("\"projection_source\":${projection}")
+    parts.push("\"interchange\":${interchange}")
+    parts.push("\"cluster_id\":${cluster}")
+    parts.push("\"node_id\":${node}")
+    .Ok(bmcp_json_object(parts.clone()))
+}
+
+/// Local `bankai serve` must never silently downgrade an explicit cluster
+/// configuration into an independent writer.
+pub fn bmcp_profile_require_local(profile: BmcpProfile) -> Result<bool, BmcpError> {
+    match profile.mode {
+        BmcpMode.Local => .Ok(true)
+        BmcpMode.Clustered => .Err(bmcp_error("local daemon refused for clustered Bankai profile"))
+    }
+}
+
+pub fn bmcp_profile_require_clustered(profile: BmcpProfile) -> Result<bool, BmcpError> {
+    match profile.mode {
+        BmcpMode.Clustered => {
+            match profile.cluster_id {
+                .Some(cluster) => {
+                    match profile.node_id {
+                        .Some(node) => {
+                            if cluster != "" && node != "" {
+                                .Ok(true)
+                            } else {
+                                .Err(bmcp_error("clustered daemon requires cluster_id and node_id"))
+                            }
+                        }
+                        .None => .Err(bmcp_error("clustered daemon requires cluster_id and node_id"))
+                    }
+                }
+                .None => .Err(bmcp_error("clustered daemon requires cluster_id and node_id"))
+            }
+        }
+        BmcpMode.Local => .Err(bmcp_error("clustered daemon requires a clustered Bankai profile"))
+    }
+}
+
+pub fn bmcp_profile_save(workspace: str, profile: BmcpProfile) -> Result<bool, BmcpError> needs { std.sys.Fs } {
+    let path = bmcp_profile_path(workspace.clone())
+    let dir = "${workspace}/.bankai"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return .Err(bmcp_error("cannot create the .bankai directory"))
+    }
+    let body = bmcp_profile_to_json(profile)?
+    std.sys.write_text(path, "${body}\n") catch {
+        std.sys.IoError { .. } => return .Err(bmcp_error("cannot write the platform profile"))
+    }
+    .Ok(true)
+}
+
+// ── service auth (bankai/service_auth.gleam) ────────────────────────────────
+//
+// Provenance first: a capability is a MAC-signed, expiring, issuer-checked
+// bearer token, and the domain handler never receives it. The scope lattice is
+// bloodunison's (`AuthScope` + `auth_authorize_scopes`); a method's requirement
+// is expressed as the *path* whose required scope it is, so there is exactly
+// one place that decides what "write" means.
+//
+// Divergences from the Gleam original, beyond note 3:
+//   * Role names are matched exactly ("read" / "write" / "admin"). Bankai
+//     lowercased first, so "Admin" was accepted; here a wrongly-cased role is
+//     refused, which is the same fail-closed posture as an unknown role.
+//   * `auth.Token`'s capability list is one `BmcpAccess` per token (one role,
+//     one resource): every mint call in Bankai passed exactly one capability.
+//   * The secret is read from and written to `<workspace>/service-auth.key` as
+//     64 lowercase hex characters (reusing `bsync_is_hash_hex` as the shape
+//     gate) instead of an FFI-generated 0600 binary blob: `std.sys.Fs` here has
+//     no mode bits, and the secret still never leaves the workspace file.
+
+@derive(Copy, Eq)
+pub enum BmcpAccess {
+    ReadOnly
+    WriteOnly
+    Administrator
+}
+
+pub const bmcp_auth_issuer: str = "bankai"
+
+pub const bmcp_auth_resource: str = "db:bankai"
+
+pub const bmcp_auth_prefix: str = "BMCP1."
+
+pub const bmcp_auth_default_ttl: i64 = 3600
+
+pub const bmcp_auth_max_ttl: i64 = 2_592_000
+
+pub const bmcp_auth_local_admin_ttl: i64 = 300
+
+pub const bmcp_auth_mac_domain: str = "bmcp-mac"
+
+pub fn bmcp_access_name(access: BmcpAccess) -> str {
+    match access {
+        BmcpAccess.ReadOnly => "read"
+        BmcpAccess.WriteOnly => "write"
+        BmcpAccess.Administrator => "admin"
+    }
+}
+
+pub fn bmcp_access_from_str(role: str) -> Result<BmcpAccess, BmcpError> {
+    match role {
+        "read" => .Ok(BmcpAccess.ReadOnly)
+        "write" => .Ok(BmcpAccess.WriteOnly)
+        "admin" => .Ok(BmcpAccess.Administrator)
+        _ => .Err(bmcp_error("capability role must be read, write, or admin"))
+    }
+}
+
+/// A role's scope in bloodunison's lattice (rank 0 / 2 / 3). Read is `Public`
+/// because reading requires no write authority, not because reading is free:
+/// a token's role is only ever one of the three admitted values.
+pub fn bmcp_access_scope(access: BmcpAccess) -> bloodunison.AuthScope {
+    match access {
+        BmcpAccess.ReadOnly => bloodunison.AuthScope.Public
+        BmcpAccess.WriteOnly => bloodunison.AuthScope.DataWrite
+        BmcpAccess.Administrator => bloodunison.AuthScope.Admin
+    }
+}
+
+/// The path whose required scope is this method's requirement. Read verbs map
+/// to a public path, write verbs to `/mcp`, and `auth_mint` to `/api/admin`,
+/// so `bloodunison.auth_required_scope` stays the single policy owner.
+pub fn bmcp_method_path(method: str, params: Vec<str>) -> Result<str, BmcpError> {
+    if method == "auth_mint" {
+        return .Ok("/api/admin")
+    }
+    if method == "ready" {
+        if params.len() > 0 {
+            if params[0] == "--claim" {
+                return .Ok("/mcp")
+            }
+        }
+        return .Ok("/api/live")
+    }
+    if bmcp_is_write_method(method.clone()) {
+        return .Ok("/mcp")
+    }
+    if bmcp_is_read_method(method.clone()) {
+        return .Ok("/api/live")
+    }
+    .Err(bmcp_error("unknown service method: ${method}"))
+}
+
+pub fn bmcp_is_write_method(method: str) -> bool {
+    match method {
+        "gate_resolve"
+        | "gate_fact_ingest"
+        | "wisp_promote"
+        | "wisp_burn"
+        | "wisp_gc"
+        | "create"
+        | "update"
+        | "reclaim"
+        | "batch"
+        | "merge"
+        | "dep_add"
+        | "dep_remove"
+        | "backup"
+        | "backup_restore"
+        | "backup_prune"
+        | "sync_conflict_resolve"
+        | "sync_conflict_clear"
+        | "sync_trust"
+        | "sync_revoke"
+        | "sync_rotate"
+        | "export"
+        | "import"
+        | "sync"
+        | "sync_pull"
+        | "remember"
+        | "compact"
+        | "init"
+        | "rule_register"
+        | "rule_approve"
+        | "rule_revoke"
+        | "rule_eval"
+        | "molecule_register"
+        | "molecule_instantiate"
+        | "molecule_compose" => true
+        _ => false
+    }
+}
+
+pub fn bmcp_is_read_method(method: str) -> bool {
+    match method {
+        "ready"
+        | "backup_list"
+        | "backup_preview"
+        | "sync_conflicts"
+        | "sync_identity"
+        | "journal_tail"
+        | "gate_list"
+        | "gate_show"
+        | "gate_check"
+        | "wisp_list"
+        | "wisp_digest"
+        | "wisp_archive"
+        | "list"
+        | "dep_list"
+        | "dep_tree"
+        | "dep_traverse"
+        | "dep_graph"
+        | "dep_check"
+        | "doctor"
+        | "cluster_status"
+        | "memories"
+        | "show"
+        | "count"
+        | "blocked"
+        | "cycles"
+        | "duplicates"
+        | "stale"
+        | "history"
+        | "analytics"
+        | "search"
+        | "prime_query"
+        | "epic"
+        | "inspect"
+        | "rule_list"
+        | "rule_show"
+        | "rule_audit"
+        | "molecule_list"
+        | "molecule_show"
+        | "molecule_instance"
+        | "molecule_provenance"
+        | "molecule_progress"
+        | "molecule_current"
+        | "molecule_distill" => true
+        _ => false
+    }
+}
+
+/// Scope decision for one authorized role: `.Ok(true)` is "serve it", any
+/// refusal names the method rather than echoing credential material.
+pub fn bmcp_authorize_method(
+    access: BmcpAccess,
+    method: str,
+    params: Vec<str>
+) -> Result<bool, BmcpError> {
+    let path = bmcp_method_path(method.clone(), params.clone())?
+    let scopes = Vec.new<bloodunison.AuthScope>()
+    scopes.push(bmcp_access_scope(access))
+    match bloodunison.auth_authorize_scopes(scopes.clone(), path) {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Err(bmcp_error("capability denied for method: ${method}"))
+    }
+}
+
+// ── token minting and verification ──────────────────────────────────────────
+
+/// The claims a verified token carries. `access` is the only authority the
+/// dispatcher's caller needs; the raw payload never travels further.
+@derive(Eq)
+pub struct BmcpClaims {
+    pub id: str
+    pub issuer: str
+    pub expires_at: i64
+    pub access: BmcpAccess
+}
+
+pub fn bmcp_token_payload(
+    access: BmcpAccess,
+    token_id: str,
+    expires_at: i64
+) -> Result<str, BmcpError> {
+    let id = bmcp_json_quote(token_id.clone())?
+    let role = bmcp_json_quote(bmcp_access_name(access.clone()))?
+    let parts = Vec.new<str>()
+    parts.push("\"id\":${id}")
+    parts.push("\"iss\":${bmcp_json_quote(bmcp_auth_issuer.clone())?}")
+    parts.push("\"exp\":${expires_at}")
+    parts.push("\"role\":${role}")
+    parts.push("\"res\":${bmcp_json_quote(bmcp_auth_resource.clone())?}")
+    .Ok(bmcp_json_object(parts.clone()))
+}
+
+/// The token's tag: keyed SHA-256 over `domain \n secret \n payload`. Named a
+/// keyed digest, not HMAC — this package has no crypto FFI and the bytes are
+/// unambiguous because the domain and the secret are newline-separated and
+/// neither carries a newline (the secret is 64 hex characters, the payload is
+/// a JSON object).
+pub fn bmcp_token_tag(secret: str, payload: str) -> str {
+    bloodunison.hash_to_hex(bloodunison.hash_str("${bmcp_auth_mac_domain}\n${secret}\n${payload}"))
+}
+
+/// Compare two tag hex strings without an early exit, so a caller cannot time
+/// how many leading characters were right.
+pub fn bmcp_tag_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i)).to_u64()
+        i += 1
+    }
+    diff == 0
+}
+
+/// Mint a signed, expiring capability token. Pure: the caller supplies the
+/// token id entropy and the clock, so minting is reproducible in a test.
+/// A `.` inside the id is refused because the wire format delimits on it.
+pub fn bmcp_mint(
+    secret: str,
+    role: str,
+    ttl_seconds: i64,
+    token_id: str,
+    now_seconds: i64
+) -> Result<str, BmcpError> {
+    let access = bmcp_access_from_str(role)?
+    if ttl_seconds <= 0 || ttl_seconds > bmcp_auth_max_ttl {
+        return .Err(bmcp_error("token ttl must be between 1 and 2592000 seconds"))
+    }
+    if token_id == "" {
+        return .Err(bmcp_error("token id must not be empty"))
+    }
+    if token_id.contains(".") {
+        return .Err(bmcp_error("token id must not contain a dot"))
+    }
+    let payload = bmcp_token_payload(access.clone(), token_id.clone(), now_seconds + ttl_seconds)?
+    let tag = bmcp_token_tag(secret.clone(), payload.clone())
+    .Ok("${bmcp_auth_prefix}${payload}.${tag}")
+}
+
+pub fn bmcp_mint_default(
+    secret: str,
+    role: str,
+    token_id: str,
+    now_seconds: i64
+) -> Result<str, BmcpError> {
+    bmcp_mint(secret, role, bmcp_auth_default_ttl, token_id, now_seconds)
+}
+
+/// Local CLI requests bootstrap with a short-lived admin capability derived
+/// from the workspace secret. The secret itself is never put on the wire.
+pub fn bmcp_local_admin_token(
+    secret: str,
+    token_id: str,
+    now_seconds: i64
+) -> Result<str, BmcpError> {
+    bmcp_mint(secret, "admin", bmcp_auth_local_admin_ttl, token_id, now_seconds)
+}
+
+/// Verify provenance: prefix, MAC, claims shape, issuer, expiry. Every failure
+/// is named so an operator can tell a wrong key from a stale token.
+pub fn bmcp_verify(secret: str, token: str, now_seconds: i64) -> Result<BmcpClaims, BmcpError> {
+    if !token.starts_with(bmcp_auth_prefix) {
+        return .Err(bmcp_error("capability token algorithm must be BMCP1 keyed sha256"))
+    }
+    let body = token[bmcp_auth_prefix.len()..token.len()].clone()
+    let parts = body.split(".")
+    if parts.len() != 2 {
+        return .Err(bmcp_error("invalid capability signature"))
+    }
+    let payload = parts[0].clone()
+    let tag = parts[1].clone()
+    let expected = bmcp_token_tag(secret.clone(), payload.clone())
+    if !bmcp_tag_equal(expected.clone(), tag.clone()) {
+        return .Err(bmcp_error("invalid capability signature"))
+    }
+    let parsed = match bmcp_parse_json(payload.clone()) {
+        .Ok(value) => value.clone()
+        .Err(_) => return .Err(bmcp_error("invalid capability payload"))
+    }
+    let issuer = match bmcp_obj_str(parsed.clone(), "iss") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid capability claims"))
+    }
+    let expires_at = match bmcp_obj_i64(parsed.clone(), "exp") {
+        .Some(value) => value
+        .None => return .Err(bmcp_error("invalid capability claims"))
+    }
+    if issuer != bmcp_auth_issuer {
+        return .Err(bmcp_error("capability issuer is not trusted"))
+    }
+    if expires_at <= now_seconds {
+        return .Err(bmcp_error("capability token has expired"))
+    }
+    let token_id = match bmcp_obj_str(parsed.clone(), "id") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid capability payload"))
+    }
+    let resource = match bmcp_obj_str(parsed.clone(), "res") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid capability payload"))
+    }
+    if resource != bmcp_auth_resource {
+        return .Err(bmcp_error("invalid capability payload"))
+    }
+    let role = match bmcp_obj_str(parsed.clone(), "role") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("invalid capability payload"))
+    }
+    let access = bmcp_access_from_str(role.clone())?
+    .Ok(BmcpClaims {
+        id: token_id.clone()
+        issuer: issuer.clone()
+        expires_at: expires_at
+        access: access.clone()
+    })
+}
+
+/// Authenticate *and* authorize one service method. The capability requirement
+/// is resolved first (an unknown method fails closed before any credential
+/// work), exactly as the Gleam original ordered it.
+pub fn bmcp_authorize_request(
+    secret: str,
+    token: str,
+    method: str,
+    params: Vec<str>,
+    now_seconds: i64
+) -> Result<BmcpClaims, BmcpError> {
+    let path = bmcp_method_path(method.clone(), params.clone())?
+    let claims = bmcp_verify(secret.clone(), token.clone(), now_seconds)?
+    let scopes = Vec.new<bloodunison.AuthScope>()
+    scopes.push(bmcp_access_scope(claims.access.clone()))
+    match bloodunison.auth_authorize_scopes(scopes.clone(), path) {
+        .Ok(_) => .Ok(claims.clone())
+        .Err(_) => .Err(bmcp_error("capability denied for method: ${method}"))
+    }
+}
+
+// ── the workspace secret file ───────────────────────────────────────────────
+
+pub fn bmcp_secret_path(workspace: str) -> str {
+    "${workspace}/service-auth.key"
+}
+
+pub fn bmcp_secret_store(workspace: str, secret: str) -> Result<bool, BmcpError> needs { std.sys.Fs } {
+    if !bsync_is_hash_hex(secret.clone()) {
+        return .Err(bmcp_error("service auth secret must be 64 lowercase hex characters"))
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(workspace.clone())?
+    } catch {
+        _ => return .Err(bmcp_error("cannot create the workspace directory")),
+    }
+    let _ = try {
+        std.sys.write_text(bmcp_secret_path(workspace.clone()), "${secret}\n")?
+    } catch {
+        _ => return .Err(bmcp_error("cannot write the service auth secret")),
+    }
+    .Ok(true)
+}
+
+/// A missing or malformed secret is an error, never an implicit fresh key: a
+/// daemon that silently rotates its own secret would invalidate every client
+/// capability in flight.
+pub fn bmcp_secret_load(workspace: str) -> Result<str, BmcpError> needs { std.sys.Fs } {
+    let path = bmcp_secret_path(workspace.clone())
+    let raw = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err(bmcp_error("service auth secret is missing: ${path}")),
+        _ => return .Err(bmcp_error("service auth secret is not valid UTF-8: ${path}")),
+    }
+    let secret = raw.trim()
+    if !bsync_is_hash_hex(secret.clone()) {
+        return .Err(bmcp_error("service auth secret must be 64 lowercase hex characters"))
+    }
+    .Ok(secret.clone())
+}
+
+// ── the authenticated service protocol (bankai/service_protocol.gleam) ──────
+
+pub struct BmcpRequest {
+    pub method: str
+    pub params: Vec<str>
+    pub token: str
+    pub id: i64
+}
+
+/// Decode one protocol line. `params` is required (an absent params list is a
+/// malformed request, not an empty one), `token` defaults to empty so the
+/// authorization gate — not the parser — reports the missing credential.
+pub fn bmcp_parse_service_request(line: str) -> Result<BmcpRequest, BmcpError> {
+    let parsed = match bmcp_parse_json(line) {
+        .Ok(value) => value.clone()
+        .Err(_) => return .Err(bmcp_error("parse error"))
+    }
+    let method = match bmcp_obj_str(parsed.clone(), "method") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("parse error"))
+    }
+    match bmcp_obj_field(parsed.clone(), "params") {
+        .Some(params_value) => {
+            match params_value {
+                BmcpJson.JArr(items) => {
+                    let params = Vec.new<str>()
+                    let i: u64 = 0
+                    while i < items.len() {
+                        match bmcp_as_str(items[i].clone()) {
+                            .Some(text) => params.push(text.clone())
+                            .None => return .Err(bmcp_error("parse error"))
+                        }
+                        i += 1
+                    }
+                    let token = match bmcp_obj_str(parsed.clone(), "token") {
+                        .Some(text) => text.clone()
+                        .None => "".clone()
+                    }
+                    let id = match bmcp_obj_i64(parsed.clone(), "id") {
+                        .Some(value) => value
+                        .None => return .Err(bmcp_error("parse error"))
+                    }
+                    .Ok(BmcpRequest {
+                        method: method.clone()
+                        params: params.clone()
+                        token: token.clone()
+                        id: id
+                    })
+                }
+                _ => .Err(bmcp_error("parse error"))
+            }
+        }
+        .None => .Err(bmcp_error("parse error"))
+    }
+}
+
+/// What the protocol layer hands the transport: either a dispatchable request
+/// with only method/params data, or the refusal to render. The domain handler
+/// is called with `method` and `params` and never sees `claims` or the token.
+pub enum BmcpRoute {
+    Dispatch { id: i64, method: str, params: Vec<str>, claims: BmcpClaims }
+    Refused { id: i64, message: str }
+}
+
+pub fn bmcp_service_route(secret: str, line: str, now_seconds: i64) -> BmcpRoute {
+    let request = match bmcp_parse_service_request(line) {
+        .Ok(value) => value.clone()
+        .Err(_) => return BmcpRoute.Refused { id: 0, message: "parse error" }
+    }
+    if request.token == "" {
+        return BmcpRoute.Refused { id: request.id, message: "missing capability token" }
+    }
+    match bmcp_authorize_request(
+        secret.clone(),
+        request.token.clone(),
+        request.method.clone(),
+        request.params.clone(),
+        now_seconds
+    ) {
+        .Ok(claims) => BmcpRoute.Dispatch {
+            id: request.id
+            method: request.method.clone()
+            params: request.params.clone()
+            claims: claims.clone()
+        }
+        .Err(failure) => BmcpRoute.Refused { id: request.id, message: failure.message.clone() }
+    }
+}
+
+/// A socket_wire success envelope: the domain value travels as a JSON *string*
+/// (the daemon's own `{"ok"}`/`{"error"}` line), never as a spliced raw value.
+pub fn bmcp_ok_response(id: i64, value: str) -> Result<str, BmcpError> {
+    let quoted = bmcp_json_quote(value.clone())?
+    let parts = Vec.new<str>()
+    parts.push("\"result\":${quoted}")
+    parts.push("\"id\":${id}")
+    .Ok(bmcp_json_object(parts.clone()))
+}
+
+pub fn bmcp_error_response(message: str, id: i64) -> Result<str, BmcpError> {
+    let quoted = bmcp_json_quote(message.clone())?
+    let parts = Vec.new<str>()
+    parts.push("\"error\":${quoted}")
+    parts.push("\"id\":${id}")
+    .Ok(bmcp_json_object(parts.clone()))
+}
+
+/// Render the response for whatever the dispatcher returned. A `Refused` route
+/// ignores `dispatched` entirely — no domain handler ran, so nothing it says
+/// may reach the client.
+pub fn bmcp_service_reply(
+    route: BmcpRoute,
+    dispatched: Result<str, BmcpError>
+) -> Result<str, BmcpError> {
+    match route {
+        BmcpRoute.Refused { id, message } => bmcp_error_response(message.clone(), id),
+        BmcpRoute.Dispatch { id, method, params, claims } => {
+            match dispatched {
+                .Ok(value) => bmcp_ok_response(id, value.clone())
+                .Err(failure) => bmcp_error_response(failure.message.clone(), id)
+            }
+        }
+    }
+}
+
+// ── durable export (bankai/durable_export.gleam) ────────────────────────────
+//
+// A resumable export is two facts: the event bodies on disk and the
+// high-water mark that says which events are already there. Publish writes the
+// body FIRST and advances the offset SECOND, so a crash between the two
+// re-exports a batch instead of losing one — duplicates are recoverable,
+// silence is not.
+//
+// Divergences from the Gleam original, beyond note 7:
+//   * The changefeed is not read here: the caller queries its own durable
+//     source for events past `last_offset` and hands them over as data. What
+//     this module owns is the JSONL body, the offset file, and the ordering
+//     rule between them.
+//   * `export_name` is validated as one path component, so an operator-typed
+//     name cannot walk out of `.bankai/export/`.
+
+pub const bmcp_export_dirname: str = "export"
+
+pub fn bmcp_export_dir(workspace: str) -> str {
+    "${workspace}/.bankai/${bmcp_export_dirname}"
+}
+
+/// The high-water mark: the last changefeed offset whose events are on disk.
+pub fn bmcp_export_offset_path(workspace: str) -> str {
+    "${workspace}/.bankai/exported-offset"
+}
+
+/// A missing offset file is a fresh export at 0; a corrupt one is an error, so
+/// a mangled mark never silently restarts the feed from the beginning.
+pub fn bmcp_export_offset_load(workspace: str) -> Result<i64, BmcpError> needs { std.sys.Fs } {
+    let path = bmcp_export_offset_path(workspace.clone())
+    let present = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => return .Err(bmcp_error("cannot stat the export offset file")),
+    }
+    if !present {
+        return .Ok(0)
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        _ => return .Err(bmcp_error("export offset file is unreadable")),
+    }
+    let text = raw.trim()
+    let parsed: Result<i64, bool> = try {
+        .Ok(std.num.parse_i64(text.clone())?)
+    } catch {
+        _ => { .Err(true) }
+    }
+    match parsed {
+        .Ok(value) => {
+            if value < 0 {
+                return .Err(bmcp_error("export offset must not be negative"))
+            }
+            .Ok(value)
+        }
+        .Err(_) => .Err(bmcp_error("export offset is not an integer")),
+    }
+}
+
+pub fn bmcp_export_offset_save(workspace: str, offset: i64) -> Result<bool, BmcpError> needs { std.sys.Fs } {
+    if offset < 0 {
+        return .Err(bmcp_error("export offset must not be negative"))
+    }
+    let dir = "${workspace}/.bankai"
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        _ => return .Err(bmcp_error("cannot create the .bankai directory")),
+    }
+    let _ = try {
+        std.sys.write_text(bmcp_export_offset_path(workspace.clone()), "${offset}\n")?
+    } catch {
+        _ => return .Err(bmcp_error("cannot write the export offset file")),
+    }
+    .Ok(true)
+}
+
+/// Is there anything past the last exported mark? A watermark equal to the
+/// mark means the export is current.
+pub fn bmcp_export_has_work(last_offset: i64, watermark: i64) -> bool {
+    watermark > last_offset
+}
+
+/// One exported changefeed event: the offset that lets an import resume, the
+/// change verb, the task it touched, and the task's canonical hash so a reader
+/// can tell a replayed body from a rewritten one.
+pub struct BmcpExportEvent {
+    pub offset: i64
+    pub op: str
+    pub task_id: str
+    pub content_hash: str
+}
+
+pub fn bmcp_export_event_json(event: BmcpExportEvent) -> Result<str, BmcpError> {
+    let op = bmcp_json_quote(event.op.clone())?
+    let task_id = bmcp_json_quote(event.task_id.clone())?
+    let content_hash = bmcp_json_quote(event.content_hash.clone())?
+    let parts = Vec.new<str>()
+    parts.push("\"offset\":${event.offset}")
+    parts.push("\"op\":${op}")
+    parts.push("\"task_id\":${task_id}")
+    parts.push("\"content_hash\":${content_hash}")
+    .Ok(bmcp_json_object(parts.clone()))
+}
+
+/// The export body: one JSON object per line, trailing newline, no header.
+/// Reuses `bsync_jsonl_body` so the JSONL contract has one owner.
+pub fn bmcp_export_body(events: Vec<BmcpExportEvent>) -> Result<str, BmcpError> {
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < events.len() {
+        lines.push(bmcp_export_event_json(events[i].clone())?)
+        i += 1
+    }
+    .Ok(bsync_jsonl_body(lines.clone()))
+}
+
+pub fn bmcp_export_parse_line(line: str) -> Result<BmcpExportEvent, BmcpError> {
+    let parsed = match bmcp_parse_json(line) {
+        .Ok(value) => value.clone()
+        .Err(_) => return .Err(bmcp_error("export line is not a json object")),
+    }
+    let offset = match bmcp_obj_i64(parsed.clone(), "offset") {
+        .Some(value) => value
+        .None => return .Err(bmcp_error("export line is missing offset")),
+    }
+    let op = match bmcp_obj_str(parsed.clone(), "op") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("export line is missing op")),
+    }
+    let task_id = match bmcp_obj_str(parsed.clone(), "task_id") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("export line is missing task_id")),
+    }
+    let content_hash = match bmcp_obj_str(parsed.clone(), "content_hash") {
+        .Some(text) => text.clone()
+        .None => return .Err(bmcp_error("export line is missing content_hash")),
+    }
+    .Ok(BmcpExportEvent {
+        offset: offset
+        op: op.clone()
+        task_id: task_id.clone()
+        content_hash: content_hash.clone()
+    })
+}
+
+/// One path component, not a path: no separators, no `..`, no empty name.
+pub fn bmcp_export_name_ok(name: str) -> bool {
+    if name == "" {
+        return false
+    }
+    if name.contains("/") || name.contains("..") || name.contains("\n") {
+        return false
+    }
+    true
+}
+
+/// Publish a batch: write the body, then move the mark. Returns the path that
+/// was written, or `""` when `watermark` is not past `last_offset` (nothing to
+/// do — an idempotent re-run is not an error).
+pub fn bmcp_export_publish(
+    workspace: str,
+    name: str,
+    events: Vec<BmcpExportEvent>,
+    last_offset: i64,
+    watermark: i64
+) -> Result<str, BmcpError> needs { std.sys.Fs } {
+    if !bmcp_export_name_ok(name.clone()) {
+        return .Err(bmcp_error("export name must be one path component"))
+    }
+    if !bmcp_export_has_work(last_offset, watermark) {
+        return .Ok("".clone())
+    }
+    let dir = bmcp_export_dir(workspace.clone())
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        _ => return .Err(bmcp_error("cannot create the export directory")),
+    }
+    let path = "${dir}/${name.clone()}.jsonl"
+    match bmcp_export_body(events.clone()) {
+        .Err(failure) => return .Err(bmcp_error(failure.message.clone())),
+        .Ok(body) => {
+            let _ = try {
+                std.sys.write_text(path.clone(), body)?
+            } catch {
+                _ => return .Err(bmcp_error("cannot write the export body: ${path}")),
+            }
+        }
+    }
+    let _ = bmcp_export_offset_save(workspace.clone(), watermark)?
+    .Ok(path.clone())
+}
+
+/// Read an export body back, one event per line. A body with an unreadable
+/// line is an error, not a partial export: a truncated resume point is worse
+/// than a refusal.
+pub fn bmcp_export_read(path: str) -> Result<Vec<BmcpExportEvent>, BmcpError> needs { std.sys.Fs } {
+    let body = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err(bmcp_error("export file is unreadable: ${path}")),
+        _ => return .Err(bmcp_error("export file is not valid UTF-8: ${path}")),
+    }
+    let lines = bsync_jsonl_lines(body)
+    let out = Vec.new<BmcpExportEvent>()
+    let i: u64 = 0
+    while i < lines.len() {
+        out.push(bmcp_export_parse_line(lines[i].clone())?)
+        i += 1
+    }
+    .Ok(out.clone())
+}
+
+// ── MCP protocol (bankai/mcp.gleam) ─────────────────────────────────────────
+//
+// JSON-RPC 2.0 over stdio. The transport reads a line, hands it to
+// `bmcp_handle_message`, and gets back data: `BmcpSilent` (a notification,
+// write nothing), `BmcpReply` (one line to write), or `BmcpToolCall` (the
+// transport dispatches `tool`/`args` to the daemon and finishes the exchange
+// with `bmcp_tool_result`). Nothing in this file opens a socket or reads a
+// line, and the daemon call never carries a credential.
+
+pub const bmcp_jsonrpc_version: str = "2.0"
+
+pub const bmcp_protocol_version: str = "2025-06-18"
+
+pub const bmcp_server_name: str = "bankai"
+
+/// JSON-RPC error codes (the spec's table, named so no call site inlines -32601).
+pub const bmcp_err_parse: i64 = -32700
+
+pub const bmcp_err_invalid_request: i64 = -32600
+
+pub const bmcp_err_method_not_found: i64 = -32601
+
+pub const bmcp_err_invalid_params: i64 = -32602
+
+pub enum BmcpAction {
+    BmcpSilent
+    BmcpReply(str)
+    BmcpToolCall { id_text: str, tool: str, args: Vec<str> }
+}
+
+/// Echo a JSON-RPC id verbatim: integers stay numbers, string ids stay quoted
+/// strings (the original request's id shape is part of the contract).
+pub fn bmcp_rpc_id_text(value: BmcpJson) -> str {
+    match value {
+        BmcpJson.JInt(n) => std.text.show(n)
+        BmcpJson.JStr(text) => {
+            match bmcp_json_quote(text.clone()) {
+                .Ok(quoted) => quoted.clone()
+                .Err(_) => "null".clone()
+            }
+        }
+        _ => "null".clone()
+    }
+}
+
+pub fn bmcp_rpc_result(id_text: str, result_json: str) -> str {
+    let parts = Vec.new<str>()
+    parts.push("\"jsonrpc\":\"${bmcp_jsonrpc_version}\"")
+    parts.push("\"id\":${id_text}")
+    parts.push("\"result\":${result_json}")
+    bmcp_json_object(parts.clone())
+}
+
+/// The error envelope. The message is quoted; an unquotable message (which
+/// cannot happen for a valid UTF-8 str) degrades to a fixed sentence rather
+/// than a malformed envelope.
+pub fn bmcp_rpc_error(id_text: str, code: i64, message: str) -> str {
+    let quoted = match bmcp_json_quote(message.clone()) {
+        .Ok(text) => text.clone()
+        .Err(_) => "\"internal error\"".clone()
+    }
+    let parts = Vec.new<str>()
+    parts.push("\"jsonrpc\":\"${bmcp_jsonrpc_version}\"")
+    parts.push("\"id\":${id_text}")
+    parts.push("\"error\":{\"code\":${code},\"message\":${quoted}}")
+    bmcp_json_object(parts.clone())
+}
+
+/// Echo the client's requested protocol revision when it names one, else serve
+/// the version this server was built against.
+pub fn bmcp_negotiate_version(params: BmcpJson) -> str {
+    match bmcp_obj_str(params.clone(), "protocolVersion") {
+        .Some(text) => {
+            if text == "" {
+                bmcp_protocol_version.clone()
+            } else {
+                text.clone()
+            }
+        }
+        .None => bmcp_protocol_version.clone()
+    }
+}
+
+pub fn bmcp_initialize_result(params: BmcpJson) -> Result<str, BmcpError> {
+    let version = bmcp_json_quote(bmcp_negotiate_version(params.clone()))?
+    let name = bmcp_json_quote(bmcp_server_name.clone())?
+    let release = bmcp_json_quote(ver_current.clone())?
+    let parts = Vec.new<str>()
+    parts.push("\"protocolVersion\":${version}")
+    parts.push("\"capabilities\":{\"tools\":{}}")
+    parts.push("\"serverInfo\":{\"name\":${name},\"version\":${release}}")
+    .Ok(bmcp_json_object(parts.clone()))
+}
+
+/// The arguments of one `tools/call`: `params.arguments.args` in the shape the
+/// catalog documents, or a bare string array, which is what an operator typing
+/// the call by hand writes.
+pub fn bmcp_call_args(params: BmcpJson) -> Vec<str> {
+    match bmcp_obj_field(params.clone(), "arguments") {
+        .None => Vec.new<str>()
+        .Some(arguments) => {
+            match arguments {
+                BmcpJson.JArr(items) => bmcp_str_items(items.clone()),
+                BmcpJson.JObj(_) => bmcp_obj_strs(arguments.clone(), "args"),
+                _ => Vec.new<str>(),
+            }
+        }
+    }
+}
+
+pub fn bmcp_str_items(items: Vec<BmcpJson>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < items.len() {
+        match bmcp_as_str(items[i].clone()) {
+            .Some(text) => out.push(text.clone())
+            .None => {}
+        }
+        i += 1
+    }
+    out.clone()
+}
+
+/// One MCP message in, one action out. Policy: unknown methods are refused
+/// (-32601), unknown tools are refused (-32602) before any dispatch happens,
+/// and a message with no id is a notification — handled (or ignored) silently,
+/// because JSON-RPC forbids answering one.
+pub fn bmcp_handle_message(line: str) -> BmcpAction {
+    let parsed = match bmcp_parse_json(line) {
+        .Ok(value) => value.clone()
+        .Err(_) => return BmcpAction.BmcpReply(bmcp_rpc_error("null".clone(), bmcp_err_parse, "parse error"))
+    }
+    let id_text = match bmcp_member_of(parsed.clone(), "id") {
+        .Some(value) => bmcp_rpc_id_text(value.clone())
+        .None => "null".clone()
+    }
+    let method = match bmcp_obj_str(parsed.clone(), "method") {
+        .Some(text) => text.clone()
+        .None => return BmcpAction.BmcpReply(bmcp_rpc_error(id_text.clone(), bmcp_err_invalid_request, "invalid request: missing method"))
+    }
+    if bmcp_member_of(parsed.clone(), "id") is .None {
+        return BmcpAction.BmcpSilent
+    }
+    if method == "initialize" {
+        let params = bmcp_obj_field(parsed.clone(), "params") ?? bmcp_json_null()
+        match bmcp_initialize_result(params.clone()) {
+            .Ok(result) => return BmcpAction.BmcpReply(bmcp_rpc_result(id_text.clone(), result.clone()))
+            .Err(failure) => return BmcpAction.BmcpReply(bmcp_rpc_error(id_text.clone(), bmcp_err_invalid_request, failure.message.clone()))
+        }
+    }
+    if method == "ping" {
+        return BmcpAction.BmcpReply(bmcp_rpc_result(id_text.clone(), "{}".clone()))
+    }
+    if method == "tools/list" {
+        match bmcp_catalog_json() {
+            .Ok(catalog) => return BmcpAction.BmcpReply(bmcp_rpc_result(id_text.clone(), "{\"tools\":${catalog}}".clone()))
+            .Err(failure) => return BmcpAction.BmcpReply(bmcp_rpc_error(id_text.clone(), bmcp_err_invalid_request, failure.message.clone()))
+        }
+    }
+    if method == "tools/call" {
+        let params = bmcp_obj_field(parsed.clone(), "params") ?? bmcp_json_null()
+        let tool = match bmcp_obj_str(params.clone(), "name") {
+            .Some(text) => text.clone()
+            .None => return BmcpAction.BmcpReply(bmcp_rpc_error(id_text.clone(), bmcp_err_invalid_params, "invalid params: missing tool name"))
+        }
+        if !bmcp_catalog_has_tool(tool.clone()) {
+            return BmcpAction.BmcpReply(bmcp_rpc_error(id_text.clone(), bmcp_err_invalid_params, "invalid params: unknown tool ${tool}"))
+        }
+        return BmcpAction.BmcpToolCall {
+            id_text: id_text.clone()
+            tool: tool.clone()
+            args: bmcp_call_args(params.clone())
+        }
+    }
+    if bmcp_is_read_method(method.clone()) || bmcp_is_write_method(method.clone()) {
+        return BmcpAction.BmcpReply(bmcp_rpc_error(id_text.clone(), bmcp_err_method_not_found, "method not found: ${method}"))
+    }
+    BmcpAction.BmcpReply(bmcp_rpc_error(id_text.clone(), bmcp_err_method_not_found, "method not found: ${method}"))
+}
+
+pub fn bmcp_json_null() -> BmcpJson {
+    BmcpJson.JNull
+}
+
+/// Finish a `tools/call`: the daemon's answer becomes a one-item text content
+/// block, with `isError` set when the dispatch failed. A tool failure is a
+/// result the model can read, not a transport error, per MCP's own rule.
+pub fn bmcp_tool_result(id_text: str, outcome: Result<str, BmcpError>) -> str {
+    let text = match outcome {
+        .Ok(value) => value.clone()
+        .Err(failure) => failure.message.clone()
+    }
+    let is_error = match outcome {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    let quoted = match bmcp_json_quote(text.clone()) {
+        .Ok(q) => q.clone()
+        .Err(_) => "\"unreadable tool result\"".clone()
+    }
+    let flag = if is_error { "true".clone() } else { "false".clone() }
+    let result = "{\"content\":[{\"type\":\"text\",\"text\":${quoted}}],\"isError\":${flag}}".clone()
+    bmcp_rpc_result(id_text.clone(), result.clone())
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+fn bmcp_test_secret() -> str {
+    bloodunison.hash_to_hex(bloodunison.hash_str("bmcp-test-secret"))
+}
+
+fn bmcp_test_event(offset: i64, id: str) -> BmcpExportEvent {
+    BmcpExportEvent {
+        offset: offset
+        op: "upsert".clone()
+        task_id: id.clone()
+        content_hash: bloodunison.hash_to_hex(bloodunison.hash_str(id.clone()))
+    }
+}
+
+test "bmcp json scanner reads a nested message and quotes it back" {
+    let text = "{\"a\": [1, -2, true, false, null, \"x\\ny\"], \"b\": {\"c\": \"z\"}}"
+    let value = bmcp_parse_json(text)?
+    assert bmcp_obj_field(value.clone(), "a") is .Some(_)
+    let arr = bmcp_member_of(value.clone(), "a") ?? bmcp_json_null()
+    match arr {
+        BmcpJson.JArr(items) => {
+            assert items.len() == 6
+            assert bmcp_as_i64(items[0].clone()) == .Some(1)
+            assert bmcp_as_i64(items[1].clone()) == .Some(-2)
+            assert bmcp_as_str(items[5].clone()) == .Some("x\ny")
+        }
+        _ => assert false
+    }
+    assert bmcp_obj_str(value.clone(), "b") is .None
+    // A quoted string round-trips through the parser.
+    let quoted = bmcp_json_quote("a\"b\nc\t\u{0}1")?
+    let back = bmcp_parse_json(quoted.clone())?
+    assert bmcp_as_str(back.clone()) == .Some("a\"b\nc\t\u{0}1")
+    // Trailing bytes and truncated input are refused, not half-read.
+    assert bmcp_parse_json("{} {}").is_err()
+    assert bmcp_parse_json("{\"a\":").is_err()
+    assert bmcp_parse_json("\"open").is_err()
+    assert bmcp_parse_json("{}").is_ok()
+}
+
+test "bmcp catalog lists every tool with a description and answers membership" {
+    let tools = bmcp_catalog_tools()
+    assert tools.len() == bmcp_catalog_lines().len()
+    assert tools.len() > 50
+    assert bmcp_catalog_has_tool("create")
+    assert bmcp_catalog_has_tool("rule_audit")
+    assert !bmcp_catalog_has_tool("nonexistent_tool")
+    let i: u64 = 0
+    while i < tools.len() {
+        assert tools[i].name != ""
+        assert tools[i].description != ""
+        i += 1
+    }
+    let catalog = bmcp_catalog_json()?
+    assert catalog.starts_with("[{")
+    assert catalog.ends_with("}]")
+    assert catalog.contains("\"inputSchema\"")
+}
+
+test "bmcp platform profile defaults to local and refuses a bad contract" {
+    let local = bmcp_profile_default()
+    assert bmcp_mode_name(local.mode.clone()) == "local"
+    assert bmcp_profile_require_local(local.clone()) == .Ok(true)
+    assert bmcp_profile_require_clustered(local.clone()).is_err()
+
+    // Absence of a file selects the local profile.
+    provide { std.sys.MemFs } {
+        let workspace = "/mem/bmcp-profile-absent"
+        let loaded = bmcp_profile_load(workspace)?
+        assert bmcp_mode_name(loaded.mode.clone()) == "local"
+    }
+
+    // A cluster profile names both ids and refuses a local daemon.
+    let clustered = bmcp_profile_validate(1, "clustered", "bankai-mnesia", "aarondb-changefeed", "jsonl", .Some("c1"), .Some("n1"))?
+    assert bmcp_mode_name(clustered.mode.clone()) == "clustered"
+    assert bmcp_profile_require_clustered(clustered.clone()) == .Ok(true)
+    assert bmcp_profile_require_local(clustered.clone()).is_err()
+
+    // Every gate the schema exists for.
+    assert bmcp_profile_validate(2, "local", "bankai-mnesia", "aarondb-changefeed", "jsonl", .None, .None).is_err()
+    assert bmcp_profile_validate(1, "local", "sqlite", "aarondb-changefeed", "jsonl", .None, .None).is_err()
+    assert bmcp_profile_validate(1, "local", "bankai-mnesia", "mnesia", "jsonl", .None, .None).is_err()
+    assert bmcp_profile_validate(1, "local", "bankai-mnesia", "aarondb-changefeed", "csv", .None, .None).is_err()
+    assert bmcp_profile_validate(1, "local", "bankai-mnesia", "aarondb-changefeed", "jsonl", .Some("c1"), .None).is_err()
+    assert bmcp_profile_validate(1, "clustered", "bankai-mnesia", "aarondb-changefeed", "jsonl", .Some("c1"), .None).is_err()
+    assert bmcp_profile_validate(1, "clustered", "bankai-mnesia", "aarondb-changefeed", "jsonl", .Some(""), .Some("n1")).is_err()
+    assert bmcp_profile_validate(1, "cluster", "bankai-mnesia", "aarondb-changefeed", "jsonl", .None, .None).is_err()
+
+    // JSON round-trip keeps every field.
+    let rendered = bmcp_profile_to_json(clustered.clone())?
+    let parsed = bmcp_profile_from_json(rendered)?
+    assert parsed.cluster_id == .Some("c1")
+    assert parsed.node_id == .Some("n1")
+    assert bmcp_mode_name(parsed.mode.clone()) == "clustered"
+    assert bmcp_profile_from_json("{\"schema_version\":1}").is_err()
+    assert bmcp_profile_from_json("not json").is_err()
+}
+
+test "bmcp platform profile saves and loads through the workspace file" {
+    provide { std.sys.MemFs } {
+        let workspace = "/mem/bmcp-profile-save"
+        let profile = bmcp_profile_validate(1, "clustered", "bankai-mnesia", "aarondb-changefeed", "jsonl", .Some("c9"), .Some("n9"))?
+        assert bmcp_profile_save(workspace.clone(), profile.clone())?
+        let loaded = bmcp_profile_load(workspace.clone())?
+        assert loaded.cluster_id == .Some("c9")
+        assert loaded.node_id == .Some("n9")
+        // The file lives where the profile path says it does.
+        assert bmcp_profile_path(workspace.clone()) == "/mem/bmcp-profile-save/.bankai/bankai-platform.json"
+    }
+}
+
+test "bmcp access roles map to bloodunison scopes and read/write methods" {
+    assert bmcp_access_from_str("read") == .Ok(BmcpAccess.ReadOnly)
+    assert bmcp_access_from_str("admin") == .Ok(BmcpAccess.Administrator)
+    assert bmcp_access_from_str("Admin").is_err()
+    assert bmcp_access_from_str("root").is_err()
+
+    // Write methods need write authority; read methods do not.
+    assert bmcp_authorize_method(BmcpAccess.ReadOnly, "list", []) == .Ok(true)
+    assert bmcp_authorize_method(BmcpAccess.ReadOnly, "create", []).is_err()
+    assert bmcp_authorize_method(BmcpAccess.WriteOnly, "create", []) == .Ok(true)
+    assert bmcp_authorize_method(BmcpAccess.WriteOnly, "auth_mint", []).is_err()
+    assert bmcp_authorize_method(BmcpAccess.Administrator, "auth_mint", []) == .Ok(true)
+
+    // `ready --claim` is a write; plain `ready` is not.
+    assert bmcp_method_path("ready", []) == .Ok("/api/live")
+    assert bmcp_method_path("ready", ["--claim"]) == .Ok("/mcp")
+    assert bmcp_authorize_method(BmcpAccess.ReadOnly, "ready", ["--claim"]).is_err()
+    assert bmcp_authorize_method(BmcpAccess.WriteOnly, "ready", ["--claim"]) == .Ok(true)
+
+    // An unknown method fails closed before any scope question.
+    assert bmcp_method_path("teleport", []).is_err()
+    assert bmcp_authorize_method(BmcpAccess.Administrator, "teleport", []).is_err()
+}
+
+test "bmcp tokens are MAC-signed, expiring, issuer-checked" {
+    let secret = bmcp_test_secret()
+    let token = bmcp_mint(secret.clone(), "write", 60, "tok-1", 1000)?
+    assert token.starts_with("BMCP1.")
+    let claims = bmcp_verify(secret.clone(), token.clone(), 1030)?
+    assert claims.id == "tok-1"
+    assert claims.access == BmcpAccess.WriteOnly
+    assert claims.expires_at == 1060
+    assert claims.issuer == "bankai"
+
+    // Expiry is exact: at the deadline the token is already dead.
+    assert bmcp_verify(secret.clone(), token.clone(), 1060).is_err()
+    assert bmcp_verify(secret.clone(), token.clone(), 1059).is_ok()
+
+    // A different key is a different token, and no substring of the token
+    // authenticates.
+    let other = bloodunison.hash_to_hex(bloodunison.hash_str("other-secret"))
+    assert bmcp_verify(other.clone(), token.clone(), 1030).is_err()
+    let parts = token[6..token.len()].clone().split(".")
+    assert bmcp_verify(secret.clone(), "${bmcp_auth_prefix}${parts[0].clone()}.deadbeef", 1030).is_err()
+    assert bmcp_verify(secret.clone(), "BMCP2.${parts[0].clone()}.${parts[1].clone()}", 1030).is_err()
+    assert bmcp_verify(secret.clone(), "garbage", 1030).is_err()
+    // Tampering with the payload invalidates the tag.
+    assert bmcp_verify(secret.clone(), "${bmcp_auth_prefix}${parts[0].clone()}x.${parts[1].clone()}", 1030).is_err()
+
+    // Minting refuses a zero ttl, an oversized ttl, a dotted id, a bad role.
+    assert bmcp_mint(secret.clone(), "read", 0, "t", 1000).is_err()
+    assert bmcp_mint(secret.clone(), "read", bmcp_auth_max_ttl + 1, "t", 1000).is_err()
+    assert bmcp_mint(secret.clone(), "read", 60, "a.b", 1000).is_err()
+    assert bmcp_mint(secret.clone(), "read", 60, "", 1000).is_err()
+    assert bmcp_mint(secret.clone(), "root", 60, "t", 1000).is_err()
+    assert bmcp_mint(secret.clone(), "read", bmcp_auth_max_ttl, "t", 1000).is_ok()
+
+    // Local admin bootstrap uses the same machinery with the admin role.
+    let admin = bmcp_local_admin_token(secret.clone(), "cli-1", 500)?
+    let admin_claims = bmcp_verify(secret.clone(), admin.clone(), 600)?
+    assert admin_claims.access == BmcpAccess.Administrator
+    assert admin_claims.expires_at == 800
+    let default = bmcp_mint_default(secret.clone(), "read", "tok-2", 1000)?
+    assert bmcp_verify(secret.clone(), default.clone(), 1000 + bmcp_auth_default_ttl - 1).is_ok()
+
+    // Constant-time comparison is a real comparison.
+    assert bmcp_tag_equal("abcd", "abcd")
+    assert !bmcp_tag_equal("abcd", "abce")
+    assert !bmcp_tag_equal("abcd", "abc")
+}
+
+test "bmcp authorize_request resolves the method before the credential" {
+    let secret = bmcp_test_secret()
+    let reader = bmcp_mint(secret.clone(), "read", 60, "r1", 1000)?
+    let writer = bmcp_mint(secret.clone(), "write", 60, "w1", 1000)?
+    assert bmcp_authorize_request(secret.clone(), reader.clone(), "list", [], 1010).is_ok()
+    assert bmcp_authorize_request(secret.clone(), reader.clone(), "create", [], 1010).is_err()
+    assert bmcp_authorize_request(secret.clone(), writer.clone(), "create", [], 1010).is_ok()
+    // An unknown method is refused even with a valid token, and says so.
+    match bmcp_authorize_request(secret.clone(), writer.clone(), "teleport", [], 1010) {
+        .Ok(_) => assert false
+        .Err(failure) => assert failure.message.contains("unknown service method")
+    }
+    // A bad token on a valid method reports the credential, not the method.
+    match bmcp_authorize_request(secret.clone(), "BMCP1.nope.nope", "list", [], 1010) {
+        .Ok(_) => assert false
+        .Err(failure) => assert failure.message.contains("signature")
+    }
+}
+
+test "bmcp service auth secret file refuses a missing or malformed secret" {
+    provide { std.sys.MemFs } {
+        let workspace = "/mem/bmcp-auth"
+        // Missing secret is an error, never an implicit fresh key.
+        assert bmcp_secret_load(workspace.clone()).is_err()
+        let secret = bmcp_test_secret()
+        assert bmcp_secret_store(workspace.clone(), "short") .is_err()
+        assert bmcp_secret_store(workspace.clone(), secret.clone())?
+        let loaded = bmcp_secret_load(workspace.clone())?
+        assert loaded == secret
+        assert bmcp_secret_path(workspace.clone()) == "/mem/bmcp-auth/service-auth.key"
+    }
+}
+
+test "bmcp service protocol decodes, authorizes, and never answers a refused route with domain data" {
+    let secret = bmcp_test_secret()
+    let token = bmcp_mint(secret.clone(), "read", 60, "s1", 1000)?
+    // The token payload is itself JSON, so it must ride the wire as an escaped
+    // JSON string — spliced raw quotes would make the whole line unparseable.
+    let quoted_token = bmcp_json_quote(token.clone())?
+    let line_parts = Vec.new<str>()
+    line_parts.push("\"method\":\"list\"")
+    line_parts.push("\"params\":[\"--status\",\"open\"]")
+    line_parts.push("\"token\":${quoted_token.clone()}")
+    line_parts.push("\"id\":7")
+    let line = bmcp_json_object(line_parts.clone())
+    assert bmcp_verify(secret.clone(), token.clone(), 1010).is_ok()
+    assert bmcp_parse_service_request(line.clone()).is_ok()
+    let route = bmcp_service_route(secret.clone(), line.clone(), 1010)
+    match route.clone() {
+        BmcpRoute.Dispatch { id, method, params, claims } => {
+            assert id == 7
+            assert method == "list"
+            assert params.len() == 2
+            assert params[1] == "open"
+            assert claims.access == BmcpAccess.ReadOnly
+            let reply = bmcp_service_reply(route.clone(), .Ok("{\"ok\":true}".clone()))?
+            assert reply == "{\"result\":\"{\\\"ok\\\":true}\",\"id\":7}"
+        }
+        BmcpRoute.Refused { .. } => assert false
+    }
+
+    // A write method with a read token is refused, and the domain result
+    // handed to the reply renderer is discarded.
+    let write_parts = Vec.new<str>()
+    write_parts.push("\"method\":\"create\"")
+    write_parts.push("\"params\":[\"t\"]")
+    write_parts.push("\"token\":${quoted_token.clone()}")
+    write_parts.push("\"id\":8")
+    let write_line = bmcp_json_object(write_parts.clone())
+    let refused = bmcp_service_route(secret.clone(), write_line.clone(), 1010)
+    match refused.clone() {
+        BmcpRoute.Dispatch { .. } => assert false
+        BmcpRoute.Refused { id, message } => {
+            assert id == 8
+            assert message.contains("denied")
+        }
+    }
+    let rendered = bmcp_service_reply(refused.clone(), .Ok("SECRET-DOMAIN-DATA".clone()))?
+    assert !rendered.contains("SECRET-DOMAIN-DATA")
+    assert rendered.contains("\"error\"")
+
+    // An expired token, a missing token, and a malformed line all fail closed.
+    let stale = bmcp_service_route(secret.clone(), line.clone(), 5000)
+    match stale {
+        BmcpRoute.Dispatch { .. } => assert false
+        BmcpRoute.Refused { .. } => {}
+    }
+    let tokenless = bmcp_service_route(secret.clone(), "{\"method\":\"list\",\"params\":[],\"id\":9}", 1010)
+    match tokenless {
+        BmcpRoute.Refused { id, message } => {
+            assert id == 9
+            assert message == "missing capability token"
+        }
+        BmcpRoute.Dispatch { .. } => assert false
+    }
+    let malformed = bmcp_service_route(secret.clone(), "{not json", 1010)
+    match malformed {
+        BmcpRoute.Refused { id, message } => {
+            assert id == 0
+            assert message == "parse error"
+        }
+        BmcpRoute.Dispatch { .. } => assert false
+    }
+    // params is required and must be a string array.
+    assert bmcp_parse_service_request(token_param_missing_line(token.clone())).is_err()
+    assert bmcp_parse_service_request("{\"method\":\"list\",\"params\":[1],\"id\":1}").is_err()
+    assert bmcp_parse_service_request("{\"method\":\"list\",\"params\":[],\"id\":1}").is_ok()
+}
+
+fn token_param_missing_line(token: str) -> str {
+    "{\"method\":\"list\",\"token\":\"${token.clone()}\",\"id\":1}"
+}
+
+test "bmcp durable export writes the body before it moves the mark" {
+    provide { std.sys.MemFs } {
+        let workspace = "/mem/bmcp-export"
+        // No mark yet: a fresh export starts at zero.
+        assert bmcp_export_offset_load(workspace.clone())? == 0
+        assert bmcp_export_offset_path(workspace.clone()) == "/mem/bmcp-export/.bankai/exported-offset"
+
+        // Nothing to do when the watermark has not moved: no file, no write.
+        let idle = bmcp_export_publish(workspace.clone(), "b0".clone(), [], 5, 5)?
+        assert idle == ""
+
+        let events = Vec.new<BmcpExportEvent>()
+        events.push(bmcp_test_event(6, "bk-1".clone()))
+        events.push(bmcp_test_event(7, "bk-2".clone()))
+        assert bmcp_export_has_work(5, 7)
+        assert !bmcp_export_has_work(7, 7)
+        let path = bmcp_export_publish(workspace.clone(), "b1".clone(), events.clone(), 5, 7)?
+        assert path == "/mem/bmcp-export/.bankai/export/b1.jsonl"
+        assert bmcp_export_offset_load(workspace.clone())? == 7
+
+        // Round-trip: every event reads back with its offset, op and hash.
+        let read = bmcp_export_read(path.clone())?
+        assert read.len() == 2
+        assert read[0].offset == 6
+        assert read[0].task_id == "bk-1"
+        assert read[1].offset == 7
+        assert read[1].op == "upsert"
+        assert read[1].content_hash == events[1].content_hash
+
+        // The body is JSONL with one object per line and a trailing newline.
+        let body = bmcp_export_body(events.clone())?
+        assert bsync_jsonl_lines(body.clone()).len() == 2
+        assert body.ends_with("\n")
+        assert bmcp_export_body([])? == ""
+
+        // A name is one path component, not a path.
+        assert bmcp_export_name_ok("b2")
+        assert !bmcp_export_name_ok("")
+        assert !bmcp_export_name_ok("../escape")
+        assert !bmcp_export_name_ok("a/b")
+        assert bmcp_export_publish(workspace.clone(), "../escape".clone(), events.clone(), 7, 9).is_err()
+
+        // A body with an unreadable line refuses the whole read.
+        let _ = std.sys.write_text(std.path.join(bmcp_export_dir(workspace.clone()), "bad.jsonl".clone()), "{\"offset\":1}\n")?
+        assert bmcp_export_read(std.path.join(bmcp_export_dir(workspace.clone()), "bad.jsonl".clone())).is_err()
+        assert bmcp_export_read(std.path.join(bmcp_export_dir(workspace.clone()), "absent.jsonl".clone())).is_err()
+
+        // A non-integer mark is an error, not a silent restart at zero.
+        let _ = std.sys.write_text(bmcp_export_offset_path(workspace.clone()), "later\n")?
+        assert bmcp_export_offset_load(workspace.clone()).is_err()
+    }
+}
+
+test "bmcp handle_message serves initialize, ping, tools/list and dispatches tools/call" {
+    let init = bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")
+    match init {
+        BmcpAction.BmcpReply(text) => {
+            assert text.contains("\"id\":1")
+            assert text.contains("\"protocolVersion\":\"2025-06-18\"")
+            assert text.contains("\"serverInfo\"")
+            assert text.contains("\"capabilities\":{\"tools\":{}}")
+        }
+        _ => assert false
+    }
+
+    // A string id round-trips as a string.
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"ping\"}") {
+        BmcpAction.BmcpReply(text) => {
+            assert text.contains("\"id\":\"abc\"")
+            assert text.contains("\"result\":{}")
+        }
+        _ => assert false
+    }
+
+    // A notification gets no reply, per JSON-RPC.
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") {
+        BmcpAction.BmcpSilent => {}
+        _ => assert false
+    }
+
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") {
+        BmcpAction.BmcpReply(text) => {
+            assert text.contains("\"tools\":[{\"name\":\"ready\"")
+            assert text.contains("\"inputSchema\"")
+        }
+        _ => assert false
+    }
+
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"create\",\"arguments\":{\"args\":[\"title\",\"--label\",\"core\"]}}}") {
+        BmcpAction.BmcpToolCall { id_text, tool, args } => {
+            assert id_text == "3"
+            assert tool == "create"
+            assert args.len() == 3
+            assert args[2] == "core"
+        }
+        _ => assert false
+    }
+
+    // A bare string array is accepted as arguments too.
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"show\",\"arguments\":[\"bk-1\"]}}") {
+        BmcpAction.BmcpToolCall { tool, args, .. } => {
+            assert tool == "show"
+            assert args.len() == 1
+            assert args[0] == "bk-1"
+        }
+        _ => assert false
+    }
+
+    // An unknown tool never reaches a dispatcher.
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}") {
+        BmcpAction.BmcpReply(text) => {
+            assert text.contains("\"code\":-32602")
+            assert text.contains("unknown tool nope")
+        }
+        _ => assert false
+    }
+
+    // Unknown methods, missing methods and unparsable lines each get their own
+    // JSON-RPC code rather than a shared shrug.
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"teleport\"}") {
+        BmcpAction.BmcpReply(text) => assert text.contains("\"code\":-32601")
+        _ => assert false
+    }
+    match bmcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":7}") {
+        BmcpAction.BmcpReply(text) => assert text.contains("\"code\":-32600")
+        _ => assert false
+    }
+    match bmcp_handle_message("{oops") {
+        BmcpAction.BmcpReply(text) => assert text.contains("\"code\":-32700")
+        _ => assert false
+    }
+}
+
+test "bmcp tool_result wraps the daemon answer and flags failure in-band" {
+    let ok = bmcp_tool_result("3".clone(), .Ok("{\"ok\":true}".clone()))
+    assert ok.contains("\"content\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}]")
+    assert ok.contains("\"isError\":false")
+    let failed = bmcp_tool_result("4".clone(), .Err(bmcp_error("task bk-9 not found")))
+    assert failed.contains("\"text\":\"task bk-9 not found\"")
+    assert failed.contains("\"isError\":true")
+    assert failed.contains("\"id\":4")
+}

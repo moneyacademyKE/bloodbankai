@@ -1,0 +1,2535 @@
+namespace bloodbankai
+
+// BloodBankai port of Bankai's wisp and molecule seams:
+//   bankai/src/bankai/wisps/policy.gleam
+//   bankai/src/bankai/wisps/service.gleam
+//   bankai/src/bankai/molecules/types.gleam
+//   bankai/src/bankai/molecules/store.gleam
+//   bankai/src/bankai/molecules/service.gleam
+//
+// Reused, not rebuilt:
+//   * `types.blood` — `Task`, `TaskKind`, `TaskStatus`, `RelationType`,
+//     `Relationship`.
+//   * `canonical.blood` — Task hashing (`can_rehash`, `can_task_hash`), task
+//     JSON rendering and verified decoding (`serde_task_to_json_string`,
+//     `serde_task_from_json_string`), the Task builder, and
+//     `time_second_ns`.
+//   * `blooddb_store.blood` — the `.bdb` task store. A wisp IS a task with
+//     `TaskKind.Wisp`; promoting it rewrites that task, and burning it
+//     tombstones it so its revisions stay readable.
+//   * `graph.blood` — blocking-cycle and readiness decisions
+//     (`gph_is_blocking_relation`, `gph_would_cycle`, `gph_ready_task_ids_at`).
+//   * `bloodunison` — content hashing.
+//
+// Deliberate divergences from the Gleam originals:
+//   * No Mnesia and no `@external` FFI. Wisp lifecycle rows (expiry + archive
+//     trail) and molecule templates / instances / provenance live in one JSON
+//     ledger per workspace, rewritten whole and read back through `std.sys.Fs`
+//     — the same one-file seam `sync.blood` uses. Tasks stay in the `blooddb`
+//     `.bdb` file, so a task is never stored twice.
+//   * No clock. Every verb takes an explicit `now`, as `sync.blood` does, so
+//     expiry, GC and instantiation stay pure and testable.
+//   * `json.Json` values become JSON text, rendered deterministically (field
+//     order is fixed, no map iteration).
+//   * No tuples: `(Task, Int)` pairs, node rows and provenance triples are
+//     named structs.
+//   * `Set`/`Dict` become `Vec` + linear membership; the graphs here are a
+//     handful of nodes and encounter order is the order that was written.
+//   * Hashes render as hex (`bloodunison.hash_to_hex`) — the repo's canonical
+//     rendering — not Gleam's `hash_to_debug_string`.
+//   * `wisp_create` admits only `TaskKind.Wisp`: a lifecycle row for a
+//     non-wisp could never be promoted, only orphaned.
+//   * `mol_progress` reports `completion_pct` as an integer floor percent:
+//     the runtime has no float→text renderer, and 100/3 does not need one.
+
+// ── shared helpers ─────────────────────────────────────────────────────────
+
+/// Every failure this module reports carries a message: one error type keeps
+/// callers from matching on a shape that should never decide behaviour.
+@derive(Eq)
+pub struct Wisp_Err {
+    pub message: str
+}
+
+/// Byte-wise lexicographic string order: locale-independent and byte-exact,
+/// the same comparator `canonical.blood` uses for its sort keys.
+pub fn wisp_str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return true
+        }
+        if x > y {
+            return false
+        }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+pub fn wisp_cmp(a: str, b: str) -> Ordering {
+    if a == b {
+        .Equal
+    } else {
+        if wisp_str_lt(a, b) { .Less } else { .Greater }
+    }
+}
+
+priv fn wisp_json_push_byte(mut b: std.bytes.Bytes, c: u8) -> () {
+    if c == 34 {
+        b.push_str("\\\"")
+        return
+    }
+    if c == 92 {
+        b.push_str("\\\\")
+        return
+    }
+    if c == 10 {
+        b.push_str("\\n")
+        return
+    }
+    if c == 13 {
+        b.push_str("\\r")
+        return
+    }
+    if c == 9 {
+        b.push_str("\\t")
+        return
+    }
+    b.push_byte(c)
+}
+
+/// One JSON string literal: quotes included, the five escapes applied.
+pub fn wisp_json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(34)
+    let i: u64 = 0
+    while i < s.len() {
+        wisp_json_push_byte(mut b, s.byte(i))
+        i += 1
+    }
+    b.push_byte(34)
+    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn wisp_i64_json(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    s
+}
+
+pub fn wisp_opt_i64_json(opt: Option<i64>) -> str {
+    match opt {
+        .Some(v) => wisp_i64_json(v)
+        .None => "null"
+    }
+}
+
+pub fn wisp_opt_str_json(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => wisp_json_quote(s)
+        .None => "null"
+    }
+}
+
+pub fn wisp_bool_json(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// `[ "a", "b" ]` from a list of strings, in order.
+pub fn wisp_strs_json(values: Vec<str>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < values.len() {
+        if values.get_cloned(i) is .Some(v) {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push(wisp_json_quote(v))
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Value of `name` in `args`, or `fallback`. The flag's own diagnostic belongs
+/// to the caller, so a missing value and a bad value stay distinguishable.
+pub fn wisp_arg_value(args: Vec<str>, name: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    fallback.clone()
+}
+
+pub fn wisp_has_flag(args: Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == wanted {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ── wisps/policy.gleam ─────────────────────────────────────────────────────
+
+/// Wisp state is one of two words, not an enum: the whole policy is a single
+/// comparison, and a checked name would add a type for nothing.
+pub const wisp_state_active: str = "active"
+
+pub const wisp_state_expired: str = "expired"
+
+/// A wisp with no expiry never expires; one expires the instant `now` reaches
+/// its expiry (`at <= now`, the Gleam guard verbatim).
+pub fn wisp_policy_state(expiry: Option<i64>, now: i64) -> str {
+    if expiry is .Some(at) {
+        if at <= now {
+            return wisp_state_expired
+        }
+    }
+    wisp_state_active
+}
+
+pub fn wisp_policy_is_expired(expiry: Option<i64>, now: i64) -> bool {
+    if expiry is .Some(at) { at <= now } else { false }
+}
+
+/// Promote a wisp into ordinary work: kind becomes `DefaultTask`, its updated
+/// time moves to `now`, and the content hash is recomputed. Its id — and every
+/// revision already written under it — is untouched.
+pub fn wisp_policy_promote(task: Task, now: i64) -> Result<Task, Wisp_Err> {
+    match task.kind {
+        TaskKind.Wisp => {
+            let draft = Task {
+                id: task.id.clone()
+                title: task.title.clone()
+                description: task.description.clone()
+                status: task.status.clone()
+                assignee: task.assignee.clone()
+                priority: task.priority
+                created_at: task.created_at
+                updated_at: now
+                relationships: task.relationships.clone()
+                labels: task.labels.clone()
+                content_hash: can_empty_hash()
+                parent_id: task.parent_id.clone()
+                kind: TaskKind.DefaultTask
+                defer_until: task.defer_until
+                closure_reason: task.closure_reason.clone()
+                gate_due: task.gate_due
+                gate_satisfied: task.gate_satisfied
+                claim_lease_expires_at: task.claim_lease_expires_at
+            }
+            .Ok(can_rehash(draft))
+        }
+        _ => .Err(Wisp_Err { message: "task is not a wisp: ${task.id}" })
+    }
+}
+
+/// The disposal digest: a content hash over (schema, task, expiry, state), so a
+/// wisp's disposition is as tamper-evident as the task it describes. The
+/// source history is preserved, never rewritten.
+pub fn wisp_policy_digest(task: Task, expiry: Option<i64>, state: str) -> str {
+    let state_name = state.clone()
+    let source = "{\"schema\":1,\"task\":${serde_task_to_json_string(task)},\"expires_at\":${wisp_opt_i64_json(expiry)},\"state\":${wisp_json_quote(state_name)}}"
+    let digest = bloodunison.hash_to_hex(bloodunison.hash_str(source))
+    "{\"wisp_id\":${wisp_json_quote(task.id)},\"content_hash\":${wisp_json_quote(digest)},\"state\":${wisp_json_quote(state_name)},\"source_history_preserved\":true}"
+}
+
+/// One wisp and the expiry its lifecycle row carries.
+pub struct Wisp_Slot {
+    pub task: Task
+    pub expiry: Option<i64>
+}
+
+/// Filter by state name. An unknown name is refused rather than silently
+/// treated as `all`.
+pub fn wisp_policy_filter_state(
+    slots: Vec<Wisp_Slot>,
+    wanted: str,
+    now: i64
+) -> Result<Vec<Wisp_Slot>, Wisp_Err> {
+    if wanted == "all" {
+        return .Ok(slots.clone())
+    }
+    if wanted == "active" {
+        let out = Vec.new<Wisp_Slot>()
+        let i: u64 = 0
+        while i < slots.len() {
+            if slots.get_cloned(i) is .Some(slot) {
+                if !wisp_policy_is_expired(slot.expiry, now) {
+                    out.push(slot)
+                }
+            }
+            i += 1
+        }
+        return .Ok(out)
+    }
+    if wanted == "expired" {
+        let out = Vec.new<Wisp_Slot>()
+        let i: u64 = 0
+        while i < slots.len() {
+            if slots.get_cloned(i) is .Some(slot) {
+                if wisp_policy_is_expired(slot.expiry, now) {
+                    out.push(slot)
+                }
+            }
+            i += 1
+        }
+        return .Ok(out)
+    }
+    .Err(Wisp_Err { message: "wisp state must be all, active, or expired" })
+}
+
+// ── wisps/service.gleam ────────────────────────────────────────────────────
+//
+// One workspace holds exactly two files: the `blooddb` task store and the wisp
+// lifecycle ledger beside it. Tasks live in the `.bdb`; expiry rows and the
+// archive trail live in `wisps.json`. Neither is faked, and nothing is stored
+// twice.
+
+pub const wisp_db_file: str = "bankai.bdb"
+
+pub const wisp_ledger_file: str = "wisps.json"
+
+/// One lifecycle row: which wisp and when it expires. A wisp with no row is
+/// treated as never-expiring, the same reading `policy` gives `.None`.
+@derive(std.Json)
+pub struct Wisp_Row {
+    pub wisp_id: str
+    pub expiry: Option<i64>
+}
+
+/// One archive row: displaced evidence for a wisp that was promoted or burned.
+/// `task_hash` names the *pre-mutation* task, `task_json` the task as it stood
+/// after the action, so the row reads as "from this, to that".
+@derive(std.Json)
+pub struct Wisp_ArchiveRow {
+    pub sequence: i64
+    pub wisp_id: str
+    pub action: str
+    pub actor: str
+    pub reason: str
+    pub task_hash: str
+    pub task_json: str
+    pub at: i64
+}
+
+/// The whole lifecycle ledger for one workspace.
+@derive(std.Json)
+pub struct Wisp_Ledger {
+    pub next_sequence: i64
+    pub rows: Vec<Wisp_Row>
+    pub archives: Vec<Wisp_ArchiveRow>
+}
+
+priv fn wisp_ledger_empty() -> Wisp_Ledger {
+    Wisp_Ledger {
+        next_sequence: 0
+        rows: Vec.new<Wisp_Row>()
+        archives: Vec.new<Wisp_ArchiveRow>()
+    }
+}
+
+priv fn wisp_ledger_path(workspace: str) -> str {
+    std.path.join(workspace, wisp_ledger_file)
+}
+
+/// Load the ledger; a workspace with no ledger yet is an empty one, never an
+/// error. An unreadable or non-JSON ledger is an error — a silent empty read
+/// would make every wisp look never-expiring.
+pub fn wisp_ledger_load(workspace: str) -> Result<Wisp_Ledger, Wisp_Err>
+    needs { std.sys.Fs } {
+    let path = wisp_ledger_path(workspace)
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not inspect wisp ledger: ${path}" })
+    }
+    if !present {
+        return .Ok(wisp_ledger_empty())
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not read wisp ledger: ${path}" })
+    }
+    let ledger = try {
+        std.json.decode<Wisp_Ledger>(raw)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "wisp ledger is not valid JSON: ${path}" })
+    }
+    .Ok(ledger)
+}
+
+pub fn wisp_ledger_save(workspace: str, ledger: Wisp_Ledger) -> Result<(), Wisp_Err>
+    needs { std.sys.Fs } {
+    let path = wisp_ledger_path(workspace)
+    let _ = try {
+        std.sys.Fs.make_dir_all(workspace)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not create workspace directory: ${workspace}" })
+    }
+    let body = std.json.encode(ledger)
+    let _ = try {
+        std.sys.write_text(path, body)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not write wisp ledger: ${path}" })
+    }
+    .Ok(())
+}
+
+pub fn wisp_db_path(workspace: str) -> str {
+    std.path.join(workspace, wisp_db_file)
+}
+
+/// Open the workspace task store, creating the directory and file when absent.
+priv fn wisp_db_open(workspace: str) -> Result<bdb_Store, Wisp_Err>
+    needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(workspace)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not create workspace directory: ${workspace}" })
+    }
+    let store = try {
+        bdb_open(wisp_db_path(workspace))?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not open the task store in ${workspace}" })
+    }
+    .Ok(store)
+}
+
+priv fn wisp_row_expiry(ledger: Wisp_Ledger, id: str) -> Option<i64> {
+    let i: u64 = 0
+    while i < ledger.rows.len() {
+        if ledger.rows.get_cloned(i) is .Some(row) {
+            if row.wisp_id == id {
+                return row.expiry
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn wisp_rows_without(rows: Vec<Wisp_Row>, id: str) -> Vec<Wisp_Row> {
+    let out = Vec.new<Wisp_Row>()
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if row.wisp_id != id {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The ledger row for `id`, replaced in place so the expiry the caller just
+/// declared is the one everyone reads back.
+priv fn wisp_rows_with(rows: Vec<Wisp_Row>, id: str, expiry: Option<i64>) -> Vec<Wisp_Row> {
+    let out = Vec.new<Wisp_Row>()
+    let seen = false
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if row.wisp_id == id {
+                out.push(Wisp_Row { wisp_id: id.clone(), expiry: expiry })
+                seen = true
+            } else {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    if !seen {
+        out.push(Wisp_Row { wisp_id: id.clone(), expiry: expiry })
+    }
+    out
+}
+
+/// Append one archive row (and optionally drop the wisp's expiry row) in a
+/// single ledger write, returning the sequence number the archive row carries.
+priv fn wisp_archive_push(
+    workspace: str,
+    wisp_id: str,
+    action: str,
+    actor: str,
+    reason: str,
+    task_hash: str,
+    task_json: str,
+    at: i64,
+    drop_row: bool
+) -> Result<i64, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = wisp_ledger_load(workspace)?
+    let sequence = ledger.next_sequence + 1
+    let archives = Vec.new<Wisp_ArchiveRow>()
+    let i: u64 = 0
+    while i < ledger.archives.len() {
+        if ledger.archives.get_cloned(i) is .Some(row) {
+            archives.push(row)
+        }
+        i += 1
+    }
+    archives.push(Wisp_ArchiveRow {
+        sequence: sequence
+        wisp_id: wisp_id.clone()
+        action: action.clone()
+        actor: actor.clone()
+        reason: reason.clone()
+        task_hash: task_hash.clone()
+        task_json: task_json.clone()
+        at: at
+    })
+    let rows = if drop_row {
+        wisp_rows_without(ledger.rows, wisp_id)
+    } else {
+        wisp_rows_with(ledger.rows.clone(), wisp_id, wisp_row_expiry(ledger, wisp_id))
+    }
+    wisp_ledger_save(
+        workspace,
+        Wisp_Ledger { next_sequence: sequence, rows: rows, archives: archives }
+    )?
+    .Ok(sequence)
+}
+
+/// Expiry recorded for `id`, or `.None` when the ledger has no row for it.
+pub fn wisp_expiry(workspace: str, id: str) -> Result<Option<i64>, Wisp_Err>
+    needs { std.sys.Fs } {
+    let ledger = wisp_ledger_load(workspace)?
+    .Ok(wisp_row_expiry(ledger, id))
+}
+
+/// Every wisp in the workspace with its expiry, ordered by task id — the
+/// ordering the Gleam service produced with a sort.
+pub fn wisp_slots(workspace: str) -> Result<Vec<Wisp_Slot>, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = wisp_ledger_load(workspace)?
+    let store = wisp_db_open(workspace)?
+    let tasks = try {
+        bdb_list_tasks(store)?
+    } catch {
+        _ => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "could not list tasks in ${workspace}" })
+        }
+    }
+    bdb_close_quiet(move store)
+    let slots = Vec.new<Wisp_Slot>()
+    let ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(task) {
+            if task.kind == TaskKind.Wisp {
+                ids.push(task.id.clone())
+                slots.push(Wisp_Slot {
+                    task: task.clone()
+                    expiry: wisp_row_expiry(ledger.clone(), task.id)
+                })
+            }
+        }
+        i += 1
+    }
+    ids.sort_by { x, y => wisp_cmp(x, y) }
+    let out = Vec.new<Wisp_Slot>()
+    let k: u64 = 0
+    while k < ids.len() {
+        if ids.get_cloned(k) is .Some(id) {
+            let j: u64 = 0
+            while j < slots.len() {
+                if slots.get_cloned(j) is .Some(slot) {
+                    if slot.task.id == id {
+                        out.push(slot)
+                    }
+                }
+                j += 1
+            }
+        }
+        k += 1
+    }
+    .Ok(out)
+}
+
+/// One wisp by id. A non-wisp task is refused: the wisp verbs never reach
+/// ordinary work.
+pub fn wisp_get(workspace: str, id: str) -> Result<Task, Wisp_Err> needs { std.sys.Fs } {
+    let store = wisp_db_open(workspace)?
+    let found = try {
+        bdb_get_task(store, id)?
+    } catch {
+        _ => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "could not read the task store in ${workspace}" })
+        }
+    }
+    bdb_close_quiet(move store)
+    let task = match found {
+        .Some(t) => t
+        .None => return .Err(Wisp_Err { message: "no such wisp: ${id}" })
+    }
+    match task.kind {
+        TaskKind.Wisp => .Ok(task)
+        _ => .Err(Wisp_Err { message: "task is not a wisp: ${id}" })
+    }
+}
+
+/// `--expires-at <ns>` wins over `--ttl <seconds>`; a ttl must be positive.
+/// `--expires-at <ns>` wins over `--ttl <seconds>` wherever they appear; a ttl
+/// must be positive. Scanning for the absolute expiry first is what makes the
+/// precedence true regardless of flag order.
+pub fn wisp_parse_expiry(args: Vec<str>, now: i64) -> Result<Option<i64>, Wisp_Err> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--expires-at" {
+            if i + 1 >= args.len() {
+                return .Err(Wisp_Err { message: "wisp --expires-at must be an integer" })
+            }
+            let parsed = try {
+                std.num.parse_i64(args[i + 1])?
+            } catch {
+                _ => return .Err(Wisp_Err { message: "wisp --expires-at must be an integer" })
+            }
+            return .Ok(.Some(parsed))
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < args.len() {
+        if args[j] == "--ttl" {
+            if j + 1 >= args.len() {
+                return .Err(Wisp_Err { message: "wisp --ttl must be an integer" })
+            }
+            let ttl = try {
+                std.num.parse_i64(args[j + 1])?
+            } catch {
+                _ => return .Err(Wisp_Err { message: "wisp --ttl must be an integer" })
+            }
+            if ttl <= 0 {
+                return .Err(Wisp_Err { message: "wisp --ttl must be positive seconds" })
+            }
+            return .Ok(.Some(now + ttl * time_second_ns))
+        }
+        j += 1
+    }
+    .Ok(.None)
+}
+
+
+/// Create a wisp: the task is admitted (rehashed) into the `.bdb` store as a
+/// new revision, and its expiry lands in the ledger beside it.
+pub fn wisp_create(
+    workspace: str,
+    task: Task,
+    args: Vec<str>,
+    now: i64
+) -> Result<Task, Wisp_Err> needs { std.sys.Fs } {
+    match task.kind {
+        TaskKind.Wisp => {}
+        _ => return .Err(Wisp_Err { message: "task is not a wisp: ${task.id}" })
+    }
+    let expiry = wisp_parse_expiry(args, now)?
+    let admitted = bdb_admit(task)
+    let store = wisp_db_open(workspace)?
+    try {
+        let _ = bdb_store_task(mut store, admitted.clone())?
+    } catch {
+        _ => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "could not store wisp ${admitted.id}" })
+        }
+    }
+    bdb_close_quiet(move store)
+    let ledger = wisp_ledger_load(workspace)?
+    wisp_ledger_save(
+        workspace,
+        Wisp_Ledger {
+            next_sequence: ledger.next_sequence
+            rows: wisp_rows_with(ledger.rows, admitted.id.clone(), expiry)
+            archives: ledger.archives.clone()
+        }
+    )?
+    .Ok(admitted)
+}
+
+/// `--state all|active|expired` over the workspace's wisps, one JSON array.
+pub fn wisp_list(workspace: str, args: Vec<str>, now: i64) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let wanted = wisp_arg_value(args, "--state", "all")
+    let slots = wisp_slots(workspace)?
+    let filtered = wisp_policy_filter_state(slots, wanted, now)?
+    let out = "["
+    let i: u64 = 0
+    while i < filtered.len() {
+        if filtered.get_cloned(i) is .Some(slot) {
+            if i > 0 {
+                out.push(",")
+            }
+            let state = wisp_policy_state(slot.expiry, now)
+            let task_json = serde_task_to_json_string(slot.task)
+            out.push("{\"task\":${task_json},\"expires_at\":${wisp_opt_i64_json(slot.expiry)},\"state\":${wisp_json_quote(state)}}")
+        }
+        i += 1
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+/// Promote a wisp into ordinary work. The task gains a revision in the `.bdb`
+/// (its earlier revisions stay readable), the archive row records the hash of
+/// the wisp it came from, and the expiry row leaves the ledger.
+pub fn wisp_promote(workspace: str, id: str, args: Vec<str>, now: i64) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let previous = wisp_get(workspace, id)?
+    let updated = wisp_policy_promote(previous.clone(), now)?
+    let actor = wisp_arg_value(args, "--actor", "local")
+    let reason = wisp_arg_value(args, "--reason", "promoted local wisp")
+    let store = wisp_db_open(workspace)?
+    try {
+        let _ = bdb_store_task(mut store, updated.clone())?
+    } catch {
+        _ => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "could not store promoted wisp ${id}" })
+        }
+    }
+    bdb_close_quiet(move store)
+    let sequence = wisp_archive_push(
+        workspace,
+        id.clone(),
+        "promote",
+        actor,
+        reason,
+        bloodunison.hash_to_hex(previous.content_hash),
+        serde_task_to_json_string(updated.clone()),
+        now,
+        true
+    )?
+    let task_json = serde_task_to_json_string(updated)
+    .Ok("{\"task\":${task_json},\"archive_sequence\":${wisp_i64_json(sequence)},\"source_history_preserved\":true}")
+}
+
+/// The disposal digest for one wisp: the content hash of its own disposition.
+pub fn wisp_digest(workspace: str, id: str, now: i64) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let task = wisp_get(workspace, id)?
+    let expiry = wisp_expiry(workspace, id)?
+    let state = wisp_policy_state(expiry, now)
+    .Ok(wisp_policy_digest(task, expiry, state))
+}
+
+pub fn wisp_burn_result_json(count: i64, ids: Vec<str>, action: str) -> str {
+    "{\"action\":${wisp_json_quote(action)},\"archived_before_removal\":true,\"count\":${wisp_i64_json(count)},\"wisp_ids\":${wisp_strs_json(ids)}}"
+}
+
+/// Burn one wisp: the archive row is written *before* the tombstone, so the
+/// removal always has evidence pointing at it.
+pub fn wisp_burn(workspace: str, id: str, args: Vec<str>, now: i64) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let task = wisp_get(workspace, id)?
+    let actor = wisp_arg_value(args, "--actor", "local")
+    let reason = wisp_arg_value(args, "--reason", "explicit wisp burn")
+    let _ = wisp_archive_push(
+        workspace,
+        task.id.clone(),
+        "burn",
+        actor,
+        reason,
+        bloodunison.hash_to_hex(task.content_hash),
+        serde_task_to_json_string(task.clone()),
+        now,
+        true
+    )?
+    let store = wisp_db_open(workspace)?
+    try {
+        let _ = bdb_delete_task(mut store, task.id.clone())?
+    } catch {
+        _ => {
+            bdb_close_quiet(move store)
+            return .Err(Wisp_Err { message: "could not tombstone wisp ${task.id}" })
+        }
+    }
+    bdb_close_quiet(move store)
+    .Ok(wisp_burn_result_json(1, [task.id], "burn"))
+}
+
+/// Collect every expired wisp. `--dry-run` reports what would be burned and
+/// writes nothing at all — the preview costs nothing.
+pub fn wisp_gc(workspace: str, args: Vec<str>, now: i64) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let dry_run = wisp_has_flag(args, "--dry-run")
+    let actor = wisp_arg_value(args, "--actor", "gc")
+    let reason = wisp_arg_value(args, "--reason", "expired wisp gc")
+    let slots = wisp_slots(workspace)?
+    let expired = Vec.new<Wisp_Slot>()
+    let ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < slots.len() {
+        if slots.get_cloned(i) is .Some(slot) {
+            if wisp_policy_is_expired(slot.expiry, now) {
+                ids.push(slot.task.id.clone())
+                expired.push(slot)
+            }
+        }
+        i += 1
+    }
+    if dry_run {
+        let body = wisp_strs_json(ids.clone())
+        return .Ok("{\"dry_run\":true,\"count\":${wisp_i64_json(ids.len().to_i64())},\"wisp_ids\":${body},\"policy\":\"expired_at_or_before_now\"}")
+    }
+    let burned = Vec.new<str>()
+    let k: u64 = 0
+    while k < expired.len() {
+        if expired.get_cloned(k) is .Some(slot) {
+            let _ = wisp_archive_push(
+                workspace,
+                slot.task.id.clone(),
+                "gc",
+                actor.clone(),
+                reason.clone(),
+                bloodunison.hash_to_hex(slot.task.content_hash),
+                serde_task_to_json_string(slot.task.clone()),
+                now,
+                true
+            )?
+            let store = wisp_db_open(workspace)?
+            try {
+                let _ = bdb_delete_task(mut store, slot.task.id.clone())?
+            } catch {
+                _ => {
+                    bdb_close_quiet(move store)
+                    return .Err(Wisp_Err { message: "could not tombstone wisp ${slot.task.id}" })
+                }
+            }
+            bdb_close_quiet(move store)
+            burned.push(slot.task.id.clone())
+        }
+        k += 1
+    }
+    .Ok(wisp_burn_result_json(burned.len().to_i64(), burned, "gc"))
+}
+
+/// The archive trail for one wisp, oldest first, as the JSON array the CLI
+/// prints.
+pub fn wisp_archives(workspace: str, id: str) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = wisp_ledger_load(workspace)?
+    let out = "["
+    let i: u64 = 0
+    while i < ledger.archives.len() {
+        if ledger.archives.get_cloned(i) is .Some(row) {
+            if row.wisp_id == id {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push("{\"sequence\":${wisp_i64_json(row.sequence)},\"wisp_id\":${wisp_json_quote(row.wisp_id)},\"action\":${wisp_json_quote(row.action)},\"actor\":${wisp_json_quote(row.actor)},\"reason\":${wisp_json_quote(row.reason)},\"task_hash\":${wisp_json_quote(row.task_hash)},\"task\":${wisp_json_quote(row.task_json)},\"at\":${wisp_i64_json(row.at)}}")
+            }
+        }
+        i += 1
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+// ── molecules/types.gleam ─────────────────────────────────────────────────
+//
+// A molecule template is data: variables, nodes, edges. Decoding accepts the
+// loosest source a hand-written JSON template can be (optional description,
+// kind, priority, labels, parent, variables, edges), then `mol_validate` is the
+// one gate that decides whether a template is real.
+
+pub struct Mol_Variable {
+    pub name: str
+    pub required: bool
+    pub default: Option<str>
+}
+
+pub struct Mol_Node {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub kind: TaskKind
+    pub priority: i64
+    pub labels: Vec<str>
+    pub parent: Option<str>
+}
+
+pub struct Mol_Edge {
+    pub from: str
+    pub to: str
+    pub relation: RelationType
+}
+
+pub struct Mol_Template {
+    pub schema: i64
+    pub name: str
+    pub variables: Vec<Mol_Variable>
+    pub nodes: Vec<Mol_Node>
+    pub edges: Vec<Mol_Edge>
+}
+
+/// A node with its placeholders filled in — what materialization turns into a
+/// `Task`.
+pub struct Mol_BoundNode {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub kind: TaskKind
+    pub priority: i64
+    pub labels: Vec<str>
+    pub parent: Option<str>
+}
+
+/// One name=value binding, in the order it was resolved.
+pub struct Mol_Binding {
+    pub name: str
+    pub value: str
+}
+
+pub struct Mol_BindResult {
+    pub bindings: Vec<Mol_Binding>
+    pub nodes: Vec<Mol_BoundNode>
+}
+
+priv fn mol_val_req_str(root: std.json.Value, key: str) -> Result<str, Wisp_Err> {
+    match root.get_view(key) {
+        .None => .Err(Wisp_Err { message: "molecule template decode failed: missing ${key}" })
+        .Some(f) => match f.as_str() {
+            .Some(s) => .Ok(s)
+            .None => .Err(Wisp_Err { message: "molecule template decode failed: ${key} must be a string" })
+        }
+    }
+}
+
+priv fn mol_val_opt_str(root: std.json.Value, key: str) -> Result<Option<str>, Wisp_Err> {
+    match root.get_view(key) {
+        .None => .Ok(.None)
+        .Some(f) => {
+            if f.is_null() {
+                .Ok(.None)
+            } else {
+                match f.as_str() {
+                    .Some(s) => .Ok(.Some(s))
+                    .None => {
+                        .Err(Wisp_Err { message: "molecule template decode failed: ${key} must be a string or null" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mol_val_opt_i64(root: std.json.Value, key: str) -> Result<Option<i64>, Wisp_Err> {
+    match root.get_view(key) {
+        .None => .Ok(.None)
+        .Some(f) => {
+            if f.is_null() {
+                .Ok(.None)
+            } else {
+                match f.as_i64() {
+                    .Some(n) => .Ok(.Some(n))
+                    .None => {
+                        .Err(Wisp_Err { message: "molecule template decode failed: ${key} must be an integer" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mol_val_opt_bool(root: std.json.Value, key: str) -> Result<Option<bool>, Wisp_Err> {
+    match root.get_view(key) {
+        .None => .Ok(.None)
+        .Some(f) => {
+            if f.is_null() {
+                .Ok(.None)
+            } else {
+                match f.as_bool() {
+                    .Some(b) => .Ok(.Some(b))
+                    .None => {
+                        .Err(Wisp_Err { message: "molecule template decode failed: ${key} must be a bool" })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn mol_read_labels(root: std.json.Value) -> Result<Vec<str>, Wisp_Err> {
+    let out = Vec.new<str>()
+    match root.get_view("labels") {
+        .None => .Ok(out)
+        .Some(lv) => {
+            if !lv.is_array() {
+                return .Err(Wisp_Err { message: "molecule template decode failed: labels must be an array" })
+            }
+            let i: u64 = 0
+            while i < lv.len() {
+                if lv.at_view(i) is .Some(item) {
+                    match item.as_str() {
+                        .Some(s) => out.push(s)
+                        .None => {
+                            return .Err(Wisp_Err { message: "molecule template decode failed: labels must be strings" })
+                        }
+                    }
+                }
+                i += 1
+            }
+            .Ok(out)
+        }
+    }
+}
+
+priv fn mol_read_variables(root: std.json.Value) -> Result<Vec<Mol_Variable>, Wisp_Err> {
+    let out = Vec.new<Mol_Variable>()
+    match root.get_view("variables") {
+        .None => .Ok(out)
+        .Some(vv) => {
+            if !vv.is_array() {
+                return .Err(Wisp_Err { message: "molecule template decode failed: variables must be an array" })
+            }
+            let i: u64 = 0
+            while i < vv.len() {
+                if vv.at_view(i) is .Some(item) {
+                    let name = match mol_val_req_str(item, "name") {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let required = match mol_val_opt_bool(item, "required") {
+                        .Ok(.Some(b)) => b
+                        .Ok(.None) => false
+                        .Err(e) => return .Err(e.clone())
+                    }
+                    let default = match mol_val_opt_str(item, "default") {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e.clone())
+                    }
+                    out.push(Mol_Variable {
+                        name: name
+                        required: required
+                        default: default
+                    })
+                }
+                i += 1
+            }
+            .Ok(out)
+        }
+    }
+}
+
+priv fn mol_read_nodes(root: std.json.Value) -> Result<Vec<Mol_Node>, Wisp_Err> {
+    let out = Vec.new<Mol_Node>()
+    let nodes = match root.get_view("nodes") {
+        .None => return .Err(Wisp_Err { message: "molecule template decode failed: missing nodes" })
+        .Some(nv) => nv
+    }
+    if !nodes.is_array() {
+        return .Err(Wisp_Err { message: "molecule template decode failed: nodes must be an array" })
+    }
+    let i: u64 = 0
+    while i < nodes.len() {
+        if nodes.at_view(i) is .Some(item) {
+            let name = match mol_val_req_str(item, "name") {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let title = match mol_val_req_str(item, "title") {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let description = match mol_val_opt_str(item, "description") {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(e) => return .Err(e)
+            }
+            let kind = match mol_val_opt_str(item, "kind") {
+                .Ok(.Some(k)) => serde_kind_from_str(k)
+                .Ok(.None) => TaskKind.DefaultTask
+                .Err(e) => return .Err(e)
+            }
+            let priority = match mol_val_opt_i64(item, "priority") {
+                .Ok(.Some(p)) => p
+                .Ok(.None) => 1
+                .Err(e) => return .Err(e.clone())
+            }
+            let labels = match mol_read_labels(item) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let parent = match mol_val_opt_str(item, "parent") {
+                .Ok(v) => v
+                .Err(e) => return .Err(e.clone())
+            }
+            out.push(Mol_Node {
+                name: name
+                title: title
+                description: description
+                kind: kind
+                priority: priority
+                labels: labels
+                parent: parent
+            })
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn mol_read_edges(root: std.json.Value) -> Result<Vec<Mol_Edge>, Wisp_Err> {
+    let out = Vec.new<Mol_Edge>()
+    match root.get_view("edges") {
+        .None => .Ok(out)
+        .Some(ev) => {
+            if !ev.is_array() {
+                return .Err(Wisp_Err { message: "molecule template decode failed: edges must be an array" })
+            }
+            let i: u64 = 0
+            while i < ev.len() {
+                if ev.at_view(i) is .Some(item) {
+                    let from = match mol_val_req_str(item, "from") {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let to = match mol_val_req_str(item, "to") {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let rel_name = match mol_val_req_str(item, "relation") {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let relation = match serde_relation_from_str(rel_name) {
+                        .Some(r) => r
+                        .None => {
+                            return .Err(Wisp_Err { message: "molecule template decode failed: invalid relation ${rel_name}" })
+                        }
+                    }
+                    out.push(Mol_Edge { from: from, to: to, relation: relation })
+                }
+                i += 1
+            }
+            .Ok(out)
+        }
+    }
+}
+
+/// Decode a template from JSON text and validate it. Decode failure and
+/// validation failure stay distinguishable in the message.
+pub fn mol_decode_template(source: str) -> Result<Mol_Template, Wisp_Err> {
+    let root = std.json.Value.parse(source) catch {
+        std.json.Bad { .. } => return .Err(Wisp_Err { message: "molecule template decode failed" })
+    }
+    let schema = match mol_val_opt_i64(root, "schema") {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => return .Err(Wisp_Err { message: "molecule template decode failed: missing schema" })
+        .Err(e) => return .Err(e.clone())
+    }
+    let name = match mol_val_req_str(root, "name") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let variables = match mol_read_variables(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let nodes = match mol_read_nodes(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let edges = match mol_read_edges(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    mol_validate(Mol_Template {
+        schema: schema
+        name: name
+        variables: variables
+        nodes: nodes
+        edges: edges
+    })
+}
+
+pub fn mol_unique_strs(values: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < values.len() {
+        let j = i + 1
+        while j < values.len() {
+            if values[i] == values[j] {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn mol_contains(values: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < values.len() {
+        if values[i] == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn mol_variable_names(template: Mol_Template) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < template.variables.len() {
+        if template.variables.get_cloned(i) is .Some(v) {
+            out.push(v.name)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn mol_node_names(template: Mol_Template) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < template.nodes.len() {
+        if template.nodes.get_cloned(i) is .Some(n) {
+            out.push(n.name)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The template gate: schema, name, non-empty nodes, unique names, every
+/// placeholder declared, every reference resolvable, no blocking cycle, no
+/// parent cycle.
+pub fn mol_validate(template: Mol_Template) -> Result<Mol_Template, Wisp_Err> {
+    if template.schema != 1 {
+        return .Err(Wisp_Err { message: "unsupported molecule schema" })
+    }
+    if template.name == "" || template.nodes.len() == 0 {
+        return .Err(Wisp_Err { message: "molecule name and nodes are required" })
+    }
+    let variable_names = mol_variable_names(template.clone())
+    let node_names = mol_node_names(template.clone())
+    if !mol_unique_strs(variable_names.clone()) {
+        return .Err(Wisp_Err { message: "duplicate molecule variable" })
+    }
+    if !mol_unique_strs(node_names.clone()) {
+        return .Err(Wisp_Err { message: "duplicate molecule node" })
+    }
+    mol_validate_references(template, variable_names, node_names)
+}
+
+pub struct Mol_ParentRef {
+    pub node: str
+    pub parent: str
+}
+
+priv fn mol_validate_references(
+    template: Mol_Template,
+    variable_names: Vec<str>,
+    node_names: Vec<str>
+) -> Result<Mol_Template, Wisp_Err> {
+    // Every placeholder used anywhere in a node's text must be declared.
+    let used = Vec.new<str>()
+    let i: u64 = 0
+    while i < template.nodes.len() {
+        if template.nodes.get_cloned(i) is .Some(node) {
+            let title_parts = mol_placeholders(node.title.clone())
+            let desc_parts = mol_placeholders(node.description.clone())
+            let k: u64 = 0
+            while k < title_parts.len() {
+                if title_parts.get_cloned(k) is .Some(name) {
+                    used.push(name)
+                }
+                k += 1
+            }
+            let m: u64 = 0
+            while m < desc_parts.len() {
+                if desc_parts.get_cloned(m) is .Some(name) {
+                    used.push(name)
+                }
+                m += 1
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < used.len() {
+        if used.get_cloned(j) is .Some(name) {
+            if !mol_contains(variable_names.clone(), name.clone()) {
+                return .Err(Wisp_Err { message: "unknown molecule variable: ${name}" })
+            }
+        }
+        j += 1
+    }
+    // A parent must name a different, existing node.
+    let p: u64 = 0
+    while p < template.nodes.len() {
+        if template.nodes.get_cloned(p) is .Some(node) {
+            if node.parent is .Some(parent) {
+                if parent == node.name {
+                    return .Err(Wisp_Err { message: "invalid molecule parent reference" })
+                }
+                if !mol_contains(node_names.clone(), parent) {
+                    return .Err(Wisp_Err { message: "invalid molecule parent reference" })
+                }
+            }
+        }
+        p += 1
+    }
+    // Both endpoints of every edge must exist.
+    let e: u64 = 0
+    while e < template.edges.len() {
+        if template.edges.get_cloned(e) is .Some(edge) {
+            if !mol_contains(node_names.clone(), edge.from.clone())
+                || !mol_contains(node_names.clone(), edge.to.clone()) {
+                return .Err(Wisp_Err { message: "unknown molecule edge endpoint" })
+            }
+        }
+        e += 1
+    }
+    mol_validate_blocking_cycles(template)
+}
+
+priv fn mol_validate_blocking_cycles(template: Mol_Template) -> Result<Mol_Template, Wisp_Err> {
+    // Reuse the graph module's blocking-relation policy and cycle test rather
+    // than restating them: a template cannot encode a deadlock the dep graph
+    // would refuse.
+    let blocking = Vec.new<GphEdge>()
+    let i: u64 = 0
+    while i < template.edges.len() {
+        if template.edges.get_cloned(i) is .Some(edge) {
+            if gph_is_blocking_relation(edge.relation.clone()) {
+                blocking.push(GphEdge { from: edge.from.clone(), to: edge.to.clone() })
+            }
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < blocking.len() {
+        let edge = blocking[k].clone()
+        if gph_would_cycle(blocking.clone(), edge.from, edge.to) {
+            return .Err(Wisp_Err { message: "molecule blocking cycle" })
+        }
+        k += 1
+    }
+    mol_validate_parent_cycles(template)
+}
+
+priv fn mol_validate_parent_cycles(template: Mol_Template) -> Result<Mol_Template, Wisp_Err> {
+    let parents = Vec.new<Mol_ParentRef>()
+    let i: u64 = 0
+    while i < template.nodes.len() {
+        if template.nodes.get_cloned(i) is .Some(node) {
+            if node.parent is .Some(parent) {
+                parents.push(Mol_ParentRef { node: node.name.clone(), parent: parent })
+            }
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < parents.len() {
+        if parents.get_cloned(k) is .Some(ref_row) {
+            if mol_parent_reaches(
+                parents.clone(),
+                ref_row.parent.clone(),
+                ref_row.node.clone(),
+                Vec.new<str>()
+            ) {
+                return .Err(Wisp_Err { message: "molecule parent cycle" })
+            }
+        }
+        k += 1
+    }
+    .Ok(template.clone())
+}
+
+/// Does walking `child -> parent` from `current` ever arrive at `target`?
+priv fn mol_parent_reaches(
+    edges: Vec<Mol_ParentRef>,
+    current: str,
+    target: str,
+    seen: Vec<str>
+) -> bool {
+    if current == target {
+        return true
+    }
+    if mol_contains(seen.clone(), current.clone()) {
+        return false
+    }
+    let next_seen = Vec.new<str>()
+    let s: u64 = 0
+    while s < seen.len() {
+        if seen.get_cloned(s) is .Some(v) {
+            next_seen.push(v)
+        }
+        s += 1
+    }
+    next_seen.push(current.clone())
+    let i: u64 = 0
+    while i < edges.len() {
+        if edges.get_cloned(i) is .Some(edge) {
+            if edge.node == current {
+                if mol_parent_reaches(edges.clone(), edge.parent.clone(), target.clone(), next_seen.clone()) {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Every `{{name}}` placeholder in a piece of template text, in order.
+pub fn mol_placeholders(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = text.split("{{")
+    let i: u64 = 1
+    while i < parts.len() {
+        if parts.get_cloned(i) is .Some(part) {
+            let halves = part.split("}}")
+            if halves.len() >= 2 {
+                if halves.get_cloned(0) is .Some(name) {
+                    out.push(name)
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The canonical template source: fixed field order, no map iteration, so two
+/// equal templates hash equal. This string is what gets stored and hashed.
+pub fn mol_canonical_source(template: Mol_Template) -> str {
+    let out = "{\"schema\":${wisp_i64_json(template.schema)},\"name\":${wisp_json_quote(template.name)},\"variables\":["
+    let i: u64 = 0
+    while i < template.variables.len() {
+        if template.variables.get_cloned(i) is .Some(v) {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push("{\"name\":${wisp_json_quote(v.name)},\"required\":${wisp_bool_json(v.required)},\"default\":${wisp_opt_str_json(v.default)}}")
+        }
+        i += 1
+    }
+    out.push("],\"nodes\":[")
+    let k: u64 = 0
+    while k < template.nodes.len() {
+        if template.nodes.get_cloned(k) is .Some(n) {
+            if k > 0 {
+                out.push(",")
+            }
+            let kind = task_kind_name(n.kind)
+            out.push("{\"name\":${wisp_json_quote(n.name)},\"title\":${wisp_json_quote(n.title)},\"description\":${wisp_json_quote(n.description)},\"kind\":${wisp_json_quote(kind)},\"priority\":${wisp_i64_json(n.priority)},\"labels\":${wisp_strs_json(n.labels)},\"parent\":${wisp_opt_str_json(n.parent)}}")
+        }
+        k += 1
+    }
+    out.push("],\"edges\":[")
+    let e: u64 = 0
+    while e < template.edges.len() {
+        if template.edges.get_cloned(e) is .Some(edge) {
+            if e > 0 {
+                out.push(",")
+            }
+            let rel = relation_type_name(edge.relation)
+            out.push("{\"from\":${wisp_json_quote(edge.from)},\"to\":${wisp_json_quote(edge.to)},\"relation\":${wisp_json_quote(rel)}}")
+        }
+        e += 1
+    }
+    out.push("]}")
+    out
+}
+
+/// Content hash of a template source: 64 hex digits.
+pub fn mol_hash(source: str) -> str {
+    bloodunison.hash_to_hex(bloodunison.hash_str(source))
+}
+
+pub fn mol_bindings_json(bindings: Vec<Mol_Binding>) -> str {
+    let out = "{"
+    let i: u64 = 0
+    while i < bindings.len() {
+        if bindings.get_cloned(i) is .Some(b) {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push("${wisp_json_quote(b.name)}:${wisp_json_quote(b.value)}")
+        }
+        i += 1
+    }
+    out.push("}")
+    out
+}
+
+priv fn mol_binding_lookup(bindings: Vec<Mol_Binding>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < bindings.len() {
+        if bindings.get_cloned(i) is .Some(b) {
+            if b.name == name {
+                return .Some(b.value)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parse `name=value` binding arguments. A binding must have both halves, and
+/// the same name twice is refused rather than silently last-wins.
+pub fn mol_parse_bindings(values: Vec<str>) -> Result<Vec<Mol_Binding>, Wisp_Err> {
+    let out = Vec.new<Mol_Binding>()
+    let i: u64 = 0
+    while i < values.len() {
+        if values.get_cloned(i) is .Some(encoded) {
+            let halves = encoded.split("=")
+            if halves.len() < 2 {
+                return .Err(Wisp_Err { message: "invalid molecule binding: ${encoded}" })
+            }
+            let name = match halves.get_cloned(0) {
+                .Some(v) => v
+                .None => ""
+            }
+            let rest = Vec.new<str>()
+            let j: u64 = 1
+            while j < halves.len() {
+                if halves.get_cloned(j) is .Some(h) {
+                    rest.push(h)
+                }
+                j += 1
+            }
+            let value = std.text.join(rest, "=")
+            if name == "" {
+                return .Err(Wisp_Err { message: "invalid or duplicate molecule binding: ${encoded}" })
+            }
+            if mol_binding_lookup(out.clone(), name.clone()) is .Some(_) {
+                return .Err(Wisp_Err { message: "invalid or duplicate molecule binding: ${encoded}" })
+            }
+            out.push(Mol_Binding { name: name, value: value })
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Resolve each declared variable: supplied wins, then the default, then a
+/// required variable fails, then an optional one binds to the empty string.
+pub fn mol_resolve_bindings(
+    variables: Vec<Mol_Variable>,
+    supplied: Vec<Mol_Binding>
+) -> Result<Vec<Mol_Binding>, Wisp_Err> {
+    let out = Vec.new<Mol_Binding>()
+    let i: u64 = 0
+    while i < variables.len() {
+        if variables.get_cloned(i) is .Some(v) {
+            match mol_binding_lookup(supplied.clone(), v.name.clone()) {
+                .Some(value) => out.push(Mol_Binding { name: v.name.clone(), value: value })
+                .None => {
+                    if v.default is .Some(value) {
+                        out.push(Mol_Binding { name: v.name.clone(), value: value })
+                    } else {
+                        if v.required {
+                            return .Err(Wisp_Err { message: "missing molecule binding: ${v.name}" })
+                        }
+                        out.push(Mol_Binding { name: v.name.clone(), value: "" })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Replace every `{{name}}` with its bound value, then refuse to return text
+/// that still holds a placeholder — an unbound variable must not reach a task.
+pub fn mol_interpolate(text: str, bindings: Vec<Mol_Binding>) -> Result<str, Wisp_Err> {
+    let rendered = text.clone()
+    let i: u64 = 0
+    while i < bindings.len() {
+        if bindings.get_cloned(i) is .Some(b) {
+            rendered = rendered.replace("{{${b.name}}}", b.value.clone())
+        }
+        i += 1
+    }
+    let left = mol_placeholders(rendered.clone())
+    let k: u64 = 0
+    while k < left.len() {
+        if left.get_cloned(k) is .Some(name) {
+            return .Err(Wisp_Err { message: "unbound molecule variable: ${name}" })
+        }
+        k += 1
+    }
+    .Ok(rendered)
+}
+
+/// Bind raw `name=value` arguments against a template and render every node.
+/// An undeclared binding is refused: a typo must not be silently dropped.
+pub fn mol_bind(template: Mol_Template, raw_bindings: Vec<str>) -> Result<Mol_BindResult, Wisp_Err> {
+    let supplied = mol_parse_bindings(raw_bindings)?
+    let resolved = mol_resolve_bindings(template.variables.clone(), supplied.clone())?
+    let allowed = mol_variable_names(template.clone())
+    let i: u64 = 0
+    while i < supplied.len() {
+        if supplied.get_cloned(i) is .Some(b) {
+            if !mol_contains(allowed.clone(), b.name.clone()) {
+                return .Err(Wisp_Err { message: "unknown molecule binding: ${b.name}" })
+            }
+        }
+        i += 1
+    }
+    let nodes = Vec.new<Mol_BoundNode>()
+    let k: u64 = 0
+    while k < template.nodes.len() {
+        if template.nodes.get_cloned(k) is .Some(node) {
+            let title = mol_interpolate(node.title.clone(), resolved.clone())?
+            let description = mol_interpolate(node.description.clone(), resolved.clone())?
+            nodes.push(Mol_BoundNode {
+                name: node.name
+                title: title
+                description: description
+                kind: node.kind
+                priority: node.priority
+                labels: node.labels
+                parent: node.parent
+            })
+        }
+        k += 1
+    }
+    .Ok(Mol_BindResult { bindings: resolved, nodes: nodes })
+}
+
+// ── molecules/store.gleam — one JSON registry per workspace ────────────────
+
+pub const mol_registry_file: str = "molecules.json"
+
+@derive(std.Json)
+pub struct Mol_NodeTask {
+    pub node: str
+    pub task_id: str
+}
+
+@derive(std.Json)
+pub struct Mol_TemplateRow {
+    pub hash: str
+    pub schema: i64
+    pub name: str
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct Mol_InstanceRow {
+    pub template_hash: str
+    pub idempotency_key: str
+    pub fingerprint: str
+    pub instance_id: str
+    pub bindings_json: str
+    pub node_tasks: Vec<Mol_NodeTask>
+    pub created_at: i64
+}
+
+@derive(std.Json)
+pub struct Mol_ProvenanceRow {
+    pub task_id: str
+    pub template_hash: str
+    pub instance_id: str
+    pub node: str
+}
+
+/// The whole molecule registry for one workspace: templates, instances and the
+/// task-to-node provenance rows, in one file. `blooddb` still owns the tasks.
+@derive(std.Json)
+pub struct Mol_Ledger {
+    pub templates: Vec<Mol_TemplateRow>
+    pub instances: Vec<Mol_InstanceRow>
+    pub provenance: Vec<Mol_ProvenanceRow>
+}
+
+pub fn mol_ledger_empty() -> Mol_Ledger {
+    Mol_Ledger {
+        templates: Vec.new<Mol_TemplateRow>()
+        instances: Vec.new<Mol_InstanceRow>()
+        provenance: Vec.new<Mol_ProvenanceRow>()
+    }
+}
+
+priv fn mol_ledger_path(workspace: str) -> str {
+    std.path.join(workspace, mol_registry_file)
+}
+
+pub fn mol_ledger_load(workspace: str) -> Result<Mol_Ledger, Wisp_Err> needs { std.sys.Fs } {
+    let path = mol_ledger_path(workspace)
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not inspect molecule registry: ${path}" })
+    }
+    if !present {
+        return .Ok(mol_ledger_empty())
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not read molecule registry: ${path}" })
+    }
+    let ledger = try {
+        std.json.decode<Mol_Ledger>(raw)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "molecule registry is not valid JSON: ${path}" })
+    }
+    .Ok(ledger)
+}
+
+pub fn mol_ledger_save(workspace: str, ledger: Mol_Ledger) -> Result<(), Wisp_Err>
+    needs { std.sys.Fs } {
+    let path = mol_ledger_path(workspace)
+    let _ = try {
+        std.sys.Fs.make_dir_all(workspace)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not create workspace directory: ${workspace}" })
+    }
+    let body = std.json.encode(ledger)
+    let _ = try {
+        std.sys.write_text(path, body)?
+    } catch {
+        _ => return .Err(Wisp_Err { message: "could not write molecule registry: ${path}" })
+    }
+    .Ok(())
+}
+
+pub fn mol_template_rows_plus(rows: Vec<Mol_TemplateRow>, row: Mol_TemplateRow) -> Vec<Mol_TemplateRow> {
+    let out = Vec.new<Mol_TemplateRow>()
+    let seen = false
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(existing) {
+            if existing.hash == row.hash {
+                out.push(row.clone())
+                seen = true
+            } else {
+                out.push(existing)
+            }
+        }
+        i += 1
+    }
+    if !seen {
+        out.push(row.clone())
+    }
+    out
+}
+
+priv fn mol_find_template_row(ledger: Mol_Ledger, reference: str) -> Option<Mol_TemplateRow> {
+    let i: u64 = 0
+    while i < ledger.templates.len() {
+        if ledger.templates.get_cloned(i) is .Some(row) {
+            if row.hash == reference || row.name == reference {
+                return .Some(row)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn mol_template_name(ledger: Mol_Ledger, hash: str) -> str {
+    let i: u64 = 0
+    while i < ledger.templates.len() {
+        if ledger.templates.get_cloned(i) is .Some(row) {
+            if row.hash == hash {
+                return row.name.clone()
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn mol_node_tasks_json(rows: Vec<Mol_NodeTask>) -> str {
+    let out = "["
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push("{\"node\":${wisp_json_quote(row.node)},\"task_id\":${wisp_json_quote(row.task_id)}}")
+        }
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn mol_instance_json(row: Mol_InstanceRow, template_name: str, already_existed: bool) -> str {
+    "{\"instance_id\":${wisp_json_quote(row.instance_id)},\"template_hash\":${wisp_json_quote(row.template_hash)},\"template_name\":${wisp_json_quote(template_name)},\"idempotency_key\":${wisp_json_quote(row.idempotency_key)},\"bindings\":${row.bindings_json.clone()},\"tasks\":${mol_node_tasks_json(row.node_tasks)},\"created_at\":${wisp_i64_json(row.created_at)},\"already_existed\":${wisp_bool_json(already_existed)}}"
+}
+
+/// Register a template from JSON source. Identical source hashes equal, so a
+/// re-registration is a no-op that reports `already_existed`.
+pub fn mol_register_template(workspace: str, source: str) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let template = mol_decode_template(source)?
+    let canonical = mol_canonical_source(template.clone())
+    let hash = mol_hash(canonical.clone())
+    let ledger = mol_ledger_load(workspace)?
+    let existed = mol_find_template_row(ledger.clone(), hash.clone()) is .Some(_)
+    let rows = mol_template_rows_plus(
+        ledger.templates.clone(),
+        Mol_TemplateRow {
+            hash: hash.clone()
+            schema: template.schema
+            name: template.name.clone()
+            source: canonical
+        }
+    )
+    mol_ledger_save(
+        workspace,
+        Mol_Ledger {
+            templates: rows
+            instances: ledger.instances.clone()
+            provenance: ledger.provenance.clone()
+        }
+    )?
+    let detail = "{\"hash\":${wisp_json_quote(hash)},\"name\":${wisp_json_quote(template.name)},\"schema\":${wisp_i64_json(template.schema)},\"node_count\":${wisp_i64_json(template.nodes.len().to_i64())},\"variable_count\":${wisp_i64_json(template.variables.len().to_i64())},\"already_existed\":${wisp_bool_json(existed)}}"
+    .Ok(detail)
+}
+
+/// Every registered template with its counts, one JSON array.
+pub fn mol_list_templates(workspace: str) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let out = "["
+    let i: u64 = 0
+    while i < ledger.templates.len() {
+        if ledger.templates.get_cloned(i) is .Some(row) {
+            if i > 0 {
+                out.push(",")
+            }
+            let template = mol_decode_template(row.source.clone())?
+            out.push("{\"hash\":${wisp_json_quote(row.hash)},\"name\":${wisp_json_quote(row.name)},\"schema\":${wisp_i64_json(row.schema)},\"node_count\":${wisp_i64_json(template.nodes.len().to_i64())},\"variable_count\":${wisp_i64_json(template.variables.len().to_i64())}}")
+        }
+        i += 1
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+/// One template by hash or name, canonical source included so the caller can
+/// re-register or diff it.
+pub fn mol_show_template(workspace: str, reference: str) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let row = match mol_find_template_row(ledger.clone(), reference.clone()) {
+        .Some(row) => row
+        .None => return .Err(Wisp_Err { message: "no such molecule template: ${reference}" })
+    }
+    let template = mol_decode_template(row.source.clone())?
+    .Ok("{\"hash\":${wisp_json_quote(row.hash)},\"name\":${wisp_json_quote(row.name)},\"schema\":${wisp_i64_json(row.schema)},\"source\":${wisp_json_quote(row.source)},\"node_count\":${wisp_i64_json(template.nodes.len().to_i64())},\"variable_count\":${wisp_i64_json(template.variables.len().to_i64())}}")
+}
+
+/// Bind a template and report what would be created, writing nothing. The
+/// preview is the same code path instantiation takes, minus the writes.
+pub fn mol_preview(
+    workspace: str,
+    reference: str,
+    raw_bindings: Vec<str>
+) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let row = match mol_find_template_row(ledger, reference.clone()) {
+        .Some(row) => row
+        .None => return .Err(Wisp_Err { message: "no such molecule template: ${reference}" })
+    }
+    let template = mol_decode_template(row.source.clone())?
+    let bound = mol_bind(template.clone(), raw_bindings)?
+    let out = "{\"template\":${wisp_json_quote(row.name)},\"template_hash\":${wisp_json_quote(row.hash)},\"bindings\":${mol_bindings_json(bound.bindings)}"
+    let nodes_json = "["
+    let i: u64 = 0
+    while i < bound.nodes.len() {
+        if bound.nodes.get_cloned(i) is .Some(node) {
+            if i > 0 {
+                nodes_json.push(",")
+            }
+            nodes_json.push("{\"name\":${wisp_json_quote(node.name)},\"title\":${wisp_json_quote(node.title)},\"description\":${wisp_json_quote(node.description)},\"kind\":${wisp_json_quote(task_kind_name(node.kind))},\"priority\":${wisp_i64_json(node.priority)}}")
+        }
+        i += 1
+    }
+    nodes_json.push("]")
+    .Ok("${out},\"nodes\":${nodes_json}}")
+}
+
+/// Fingerprint of one instantiation request: template hash over the resolved
+/// bindings. Two callers asking for the same thing land on the same value.
+pub fn mol_fingerprint(template_hash: str, bindings: Vec<Mol_Binding>) -> str {
+    mol_hash("${template_hash}|${mol_bindings_json(bindings)}")
+}
+
+priv fn mol_find_instance(
+    ledger: Mol_Ledger,
+    template_hash: str,
+    idempotency_key: str
+) -> Option<Mol_InstanceRow> {
+    let i: u64 = 0
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            if row.template_hash == template_hash && row.idempotency_key == idempotency_key {
+                return .Some(row)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mol_task_id_for(instance_id: str, node: str) -> str {
+    let hex = mol_hash("${instance_id}|${node}")
+    "bk-${hex[0..8].clone()}"
+}
+
+priv fn mol_lookup_task_id(rows: Vec<Mol_NodeTask>, node: str) -> Option<str> {
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if row.node == node {
+                return .Some(row.task_id)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn mol_tasks_json_find(rows: Vec<Mol_NodeTask>, node: str) -> Option<str> {
+    mol_lookup_task_id(rows, node)
+}
+
+/// Instantiate a template: one task per node (ids derived from the instance id
+/// and the node name, so they are stable within the instance), each node's
+/// blocking edges and parent wired from the template, provenance recorded per
+/// task. A repeat call with the same template and idempotency key returns the
+/// existing instance and creates nothing.
+pub fn mol_instantiate(
+    workspace: str,
+    reference: str,
+    raw_bindings: Vec<str>,
+    idempotency_key: str,
+    now: i64
+) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let row = match mol_find_template_row(ledger.clone(), reference.clone()) {
+        .Some(row) => row
+        .None => return .Err(Wisp_Err { message: "no such molecule template: ${reference}" })
+    }
+    let template = mol_decode_template(row.source.clone())?
+    let bound = mol_bind(template.clone(), raw_bindings)?
+    let fingerprint = mol_fingerprint(row.hash.clone(), bound.bindings.clone())
+    let existing = mol_find_instance(ledger.clone(), row.hash.clone(), idempotency_key.clone())
+    if existing is .Some(found) {
+        return .Ok(mol_instance_json(found, row.name.clone(), true))
+    }
+    let instance_id = "mol-${mol_hash("${fingerprint}|${idempotency_key}|${now}|${ledger.instances.len()}")[0..8].clone()}"
+    // Ids first: an edge or a parent needs the id of a node built later.
+    let node_tasks = Vec.new<Mol_NodeTask>()
+    let a: u64 = 0
+    while a < bound.nodes.len() {
+        if bound.nodes.get_cloned(a) is .Some(node) {
+            node_tasks.push(Mol_NodeTask {
+                node: node.name.clone()
+                task_id: mol_task_id_for(instance_id.clone(), node.name.clone())
+            })
+        }
+        a += 1
+    }
+    let tasks = Vec.new<Task>()
+    let b: u64 = 0
+    while b < bound.nodes.len() {
+        if bound.nodes.get_cloned(b) is .Some(node) {
+            let rels = Vec.new<Relationship>()
+            let e: u64 = 0
+            while e < template.edges.len() {
+                if template.edges.get_cloned(e) is .Some(edge) {
+                    if edge.from == node.name {
+                        if mol_lookup_task_id(node_tasks.clone(), edge.to.clone()) is .Some(target) {
+                            rels.push(Relationship {
+                                target_id: target
+                                relation: edge.relation.clone()
+                            })
+                        }
+                    }
+                }
+                e += 1
+            }
+            let parent_id: Option<str> = match node.parent {
+                .Some(parent) => mol_lookup_task_id(node_tasks.clone(), parent)
+                .None => .None
+            }
+            let labels = Vec.new<str>()
+            labels.push("molecule")
+            labels.push(template.name.clone())
+            let l: u64 = 0
+            while l < node.labels.len() {
+                if node.labels.get_cloned(l) is .Some(label) {
+                    labels.push(label)
+                }
+                l += 1
+            }
+            let task_id = mol_lookup_task_id(node_tasks.clone(), node.name.clone()) ?? ""
+            let built = bld_build_full(
+                task_id,
+                node.title.clone(),
+                node.description.clone(),
+                TaskStatus.Open,
+                .None,
+                node.priority,
+                now,
+                now,
+                rels,
+                labels,
+                parent_id,
+                node.kind.clone()
+            )
+            tasks.push(built)
+        }
+        b += 1
+    }
+    let store = wisp_db_open(workspace)?
+    let c: u64 = 0
+    while c < tasks.len() {
+        if tasks.get_cloned(c) is .Some(task) {
+            try {
+                let _ = bdb_store_task(mut store, task.clone())?
+            } catch {
+                _ => {
+                    bdb_close_quiet(move store)
+                    return .Err(Wisp_Err { message: "could not store molecule task ${task.id}" })
+                }
+            }
+        }
+        c += 1
+    }
+    bdb_close_quiet(move store)
+    let provenance = Vec.new<Mol_ProvenanceRow>()
+    let p: u64 = 0
+    while p < ledger.provenance.len() {
+        if ledger.provenance.get_cloned(p) is .Some(row) {
+            provenance.push(row)
+        }
+        p += 1
+    }
+    let tmpl_hash = row.hash.clone()
+    let q: u64 = 0
+    while q < node_tasks.len() {
+        if node_tasks.get_cloned(q) is .Some(row) {
+            provenance.push(Mol_ProvenanceRow {
+                task_id: row.task_id.clone()
+                template_hash: tmpl_hash.clone()
+                instance_id: instance_id.clone()
+                node: row.node.clone()
+            })
+        }
+        q += 1
+    }
+    let instance = Mol_InstanceRow {
+        template_hash: row.hash.clone()
+        idempotency_key: idempotency_key.clone()
+        fingerprint: fingerprint.clone()
+        instance_id: instance_id.clone()
+        bindings_json: mol_bindings_json(bound.bindings.clone())
+        node_tasks: node_tasks
+        created_at: now
+    }
+    let instances = Vec.new<Mol_InstanceRow>()
+    let r: u64 = 0
+    while r < ledger.instances.len() {
+        if ledger.instances.get_cloned(r) is .Some(existing_row) {
+            instances.push(existing_row)
+        }
+        r += 1
+    }
+    instances.push(instance.clone())
+    mol_ledger_save(
+        workspace,
+        Mol_Ledger {
+            templates: ledger.templates.clone()
+            instances: instances
+            provenance: provenance
+        }
+    )?
+    .Ok(mol_instance_json(instance, row.name, false))
+}
+
+/// Every instance in the workspace, oldest first, with its template's name.
+pub fn mol_list_instances(workspace: str) -> Result<str, Wisp_Err> needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let out = "["
+    let i: u64 = 0
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            if i > 0 {
+                out.push(",")
+            }
+            let name = mol_template_name(ledger.clone(), row.template_hash.clone())
+            out.push(mol_instance_json(row, name, false))
+        }
+        i += 1
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+/// One instance by id, or by template hash + idempotency key.
+pub fn mol_show_instance(workspace: str, reference: str) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let i: u64 = 0
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            if row.instance_id == reference || row.idempotency_key == reference {
+                let name = mol_template_name(ledger.clone(), row.template_hash.clone())
+                return .Ok(mol_instance_json(row, name, false))
+            }
+        }
+        i += 1
+    }
+    .Err(Wisp_Err { message: "no such molecule instance: ${reference}" })
+}
+
+/// Where a task came from: the template, instance and node that produced it.
+/// A task no molecule created reports `found: false` rather than an error — it
+/// is ordinary work, not a mistake.
+pub fn mol_provenance_of_task(workspace: str, task_id: str) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let i: u64 = 0
+    while i < ledger.provenance.len() {
+        if ledger.provenance.get_cloned(i) is .Some(row) {
+            if row.task_id == task_id {
+                let name = mol_template_name(ledger.clone(), row.template_hash.clone())
+                return .Ok("{\"found\":true,\"task_id\":${wisp_json_quote(row.task_id)},\"template_hash\":${wisp_json_quote(row.template_hash)},\"template_name\":${wisp_json_quote(name)},\"instance_id\":${wisp_json_quote(row.instance_id)},\"node\":${wisp_json_quote(row.node)}}")
+            }
+        }
+        i += 1
+    }
+    .Ok("{\"found\":false,\"task_id\":${wisp_json_quote(task_id)}}")
+}
+
+/// Every task one instance owns, in node order, one JSON array.
+pub fn mol_instance_tasks(workspace: str, instance_id: str) -> Result<str, Wisp_Err>
+    needs { std.sys.Fs } {
+    let ledger = mol_ledger_load(workspace)?
+    let out = "["
+    let i: u64 = 0
+    let found = false
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            if row.instance_id == instance_id {
+                found = true
+                out.push(mol_node_tasks_json(row.node_tasks))
+            }
+        }
+        i += 1
+    }
+    if !found {
+        return .Err(Wisp_Err { message: "no such molecule instance: ${instance_id}" })
+    }
+    .Ok(out)
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+priv fn wisp_test_task(move id: str, move kind: TaskKind, now: i64) -> Task {
+    bld_build_full(
+        move id,
+        "test wisp",
+        "a wisp for the policy tests",
+        TaskStatus.Open,
+        .None,
+        1,
+        now,
+        now,
+        [],
+        [],
+        .None,
+        move kind
+    )
+}
+
+test "wisp policy expiry is one comparison and promotion rehashes" {
+    let now: i64 = 1_000 * time_second_ns
+    assert wisp_policy_state(.None, now) == wisp_state_active
+    assert wisp_policy_state(.Some(now + 1), now) == wisp_state_active
+    assert wisp_policy_state(.Some(now), now) == wisp_state_expired
+    assert wisp_policy_state(.Some(now - 1), now) == wisp_state_expired
+    let wisp = wisp_test_task("bk-wisp", TaskKind.Wisp, now)
+    assert can_content_hash_valid(wisp.clone())
+    let promoted = wisp_policy_promote(wisp.clone(), now + 5)?
+    assert promoted.kind == TaskKind.DefaultTask
+    assert promoted.id == wisp.id
+    assert promoted.updated_at == now + 5
+    assert can_content_hash_valid(promoted.clone())
+    assert bloodunison.hash_equal(promoted.content_hash, can_task_hash(promoted))
+    let ordinary = wisp_test_task("bk-ord", TaskKind.Bug, now)
+    let refused = try {
+        let _ = wisp_policy_promote(ordinary, now)?
+        false
+    } catch {
+        _ => true
+    }
+    assert refused
+}
+
+test "wisp policy digest names the wisp, its state and preserved history" {
+    let wisp = wisp_test_task("bk-wisp", TaskKind.Wisp, 10)
+    let digest = wisp_policy_digest(wisp.clone(), .Some(20), wisp_state_active)
+    assert digest.contains("\"wisp_id\":\"bk-wisp\"")
+    assert digest.contains("\"state\":\"active\"")
+    assert digest.contains("\"source_history_preserved\":true")
+    let expired = wisp_policy_digest(wisp.clone(), .Some(20), wisp_state_expired)
+    assert expired != digest
+    assert wisp_policy_digest(wisp.clone(), .Some(21), wisp_state_active) != digest
+    let never = wisp_policy_digest(wisp.clone(), .None, wisp_state_active)
+    assert never != digest
+}
+
+test "wisp policy state filter sorts rows and refuses unknown states" {
+    let now: i64 = 100
+    let active = Wisp_Slot { task: wisp_test_task("bk-a", TaskKind.Wisp, now), expiry: .Some(200) }
+    let expired = Wisp_Slot { task: wisp_test_task("bk-b", TaskKind.Wisp, now), expiry: .Some(50) }
+    let eternal = Wisp_Slot { task: wisp_test_task("bk-c", TaskKind.Wisp, now), expiry: .None }
+    let slots = Vec.new<Wisp_Slot>()
+    slots.push(active.clone())
+    slots.push(expired.clone())
+    slots.push(eternal.clone())
+    assert wisp_policy_filter_state(slots.clone(), "all", now)?.len() == 3
+    assert wisp_policy_filter_state(slots.clone(), "active", now)?.len() == 2
+    let gone = wisp_policy_filter_state(slots.clone(), "expired", now)?
+    assert gone.len() == 1
+    assert gone[0].task.id == "bk-b"
+    let refused = try {
+        let _ = wisp_policy_filter_state(slots, "nonsense", now)?
+        false
+    } catch {
+        _ => true
+    }
+    assert refused
+}
+
+test "wisp parse expiry: expires-at wins, ttl is seconds, a bad value refuses" {
+    let now: i64 = 500
+    assert wisp_parse_expiry(["--ttl", "3"], now)? == .Some(now + 3 * time_second_ns)
+    assert wisp_parse_expiry(["--expires-at", "9999"], now)? == .Some(9999)
+    let both = Vec.new<str>()
+    both.push("--ttl")
+    both.push("3")
+    both.push("--expires-at")
+    both.push("42")
+    assert wisp_parse_expiry(both, now)? == .Some(42)
+    assert wisp_parse_expiry(Vec.new<str>(), now)? == .None
+    let zero = try {
+        let _ = wisp_parse_expiry(["--ttl", "0"], now)?
+        false
+    } catch {
+        _ => true
+    }
+    assert zero
+    let junk = try {
+        let _ = wisp_parse_expiry(["--expires-at", "soon"], now)?
+        false
+    } catch {
+        _ => true
+    }
+    assert junk
+}
+
+test "wisp service creates, expires, promotes and burns through the store and ledger" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-wisp-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 100 * time_second_ns
+        let wisp = wisp_test_task("bk-w1", TaskKind.Wisp, now)
+        let created = wisp_create(ws, wisp.clone(), ["--ttl", "60"], now)?
+        assert created.id == "bk-w1"
+        assert can_content_hash_valid(created.clone())
+        assert wisp_expiry(ws, "bk-w1")? == .Some(now + 60 * time_second_ns)
+        assert wisp_list(ws, ["--state", "active"], now)?.contains("\"state\":\"active\"")
+        let before = wisp_list(ws, ["--state", "expired"], now)?
+        assert before == "[]"
+        let after = wisp_list(ws, ["--state", "expired"], now + 61 * time_second_ns)?
+        assert after.contains("\"state\":\"expired\"")
+        let promoted = wisp_promote(ws, "bk-w1", ["--reason", "worth keeping"], now + 2)?
+        assert promoted.contains("\"source_history_preserved\":true")
+        assert wisp_get(ws, "bk-w1") is .Err(_)
+        assert wisp_expiry(ws, "bk-w1")? == .None
+        let archives = wisp_archives(ws, "bk-w1")?
+        assert archives.contains("\"action\":\"promote\"")
+        assert archives.contains("\"reason\":\"worth keeping\"")
+        assert archives.contains("\"sequence\":1")
+        // A promoted task is ordinary work now: it is no longer a wisp.
+        let second = wisp_test_task("bk-w2", TaskKind.Wisp, now)
+        let _ = wisp_create(ws, second, ["--expires-at", "10"], now)?
+        let burned = wisp_burn(ws, "bk-w2", ["--reason", "noise"], now)?
+        assert burned.contains("\"count\":1")
+        assert burned.contains("\"archived_before_removal\":true")
+        let trail = wisp_archives(ws, "bk-w2")?
+        assert trail.contains("\"action\":\"burn\"")
+        assert trail.contains("\"sequence\":2")
+    }
+}
+
+test "wisp gc previews expired wisps, then collects exactly those" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-gc-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 100
+        let _ = wisp_create(ws, wisp_test_task("bk-old1", TaskKind.Wisp, now), ["--expires-at", "150"], now)?
+        let _ = wisp_create(ws, wisp_test_task("bk-old2", TaskKind.Wisp, now), ["--expires-at", "160"], now)?
+        let _ = wisp_create(ws, wisp_test_task("bk-live", TaskKind.Wisp, now), ["--expires-at", "500"], now)?
+        let _ = wisp_create(ws, wisp_test_task("bk-eternal", TaskKind.Wisp, now), [], now)?
+        let preview = wisp_gc(ws, ["--dry-run"], now + 1)?
+        assert preview.contains("\"dry_run\":true")
+        assert preview.contains("\"count\":0")
+        let preview2 = wisp_gc(ws, ["--dry-run"], now + 70)?
+        assert preview2.contains("\"count\":2")
+        assert preview2.contains("bk-old1")
+        assert preview2.contains("bk-old2")
+        // The preview wrote nothing: both wisps are still there to collect.
+        let collected = wisp_gc(ws, [], now + 70)?
+        assert collected.contains("\"count\":2")
+        assert collected.contains("\"archived_before_removal\":true")
+        let slots = wisp_slots(ws)?
+        assert slots.len() == 2
+        assert wisp_archives(ws, "bk-old1")?.contains("\"action\":\"gc\"")
+        assert wisp_archives(ws, "bk-live")? == "[]"
+    }
+}
+
+test "wisp create refuses if the wisp is already live and refuses a non-wisp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-wisp-bad-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 10
+        let refused = try {
+            let _ = wisp_create(ws, wisp_test_task("bk-b", TaskKind.Bug, now), [], now)?
+            false
+        } catch {
+            _ => true
+        }
+        assert refused
+        let bad_flag = try {
+            let _ = wisp_create(ws, wisp_test_task("bk-c", TaskKind.Wisp, now), ["--ttl", "-1"], now)?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad_flag
+    }
+}
+
+priv fn mol_test_refused(source: str) -> bool {
+    try {
+        let _ = mol_decode_template(source)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn mol_test_node_task_id(ledger: Mol_Ledger, node: str) -> Option<str> {
+    let i: u64 = 0
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            let k: u64 = 0
+            while k < row.node_tasks.len() {
+                if row.node_tasks.get_cloned(k) is .Some(nt) {
+                    if nt.node == node {
+                        return .Some(nt.task_id.clone())
+                    }
+                }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mol_test_instance_id(ledger: Mol_Ledger) -> Option<str> {
+    let i: u64 = 0
+    while i < ledger.instances.len() {
+        if ledger.instances.get_cloned(i) is .Some(row) {
+            return .Some(row.instance_id.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn mol_test_source() -> str {
+    "{\"schema\":1,\"name\":\"feature-slice\",\"variables\":[{\"name\":\"area\",\"required\":true},{\"name\":\"owner\",\"default\":\"nobody\"}],\"nodes\":[{\"name\":\"design\",\"title\":\"Design {{area}}\",\"description\":\"owned by {{owner}}\",\"kind\":\"feature\",\"priority\":2,\"labels\":[\"plan\"]},{\"name\":\"build\",\"title\":\"Build {{area}}\",\"parent\":\"design\"}],\"edges\":[{\"from\":\"build\",\"to\":\"design\",\"relation\":\"blocks\"}]}"
+}
+
+test "molecule template decode validates schema, names, placeholders, edges and parents" {
+    let template = mol_decode_template(mol_test_source())?
+    assert template.name == "feature-slice"
+    assert template.nodes.len() == 2
+    assert template.edges.len() == 1
+    assert mol_contains(mol_node_names(template.clone()), "design")
+    assert mol_contains(mol_variable_names(template.clone()), "area")
+    assert mol_hash(mol_canonical_source(template.clone())).len() == 64
+    // a second decode of the same source is byte-identical, so equal hashes
+    let twice = mol_decode_template(mol_test_source())?
+    assert mol_hash(mol_canonical_source(twice)) == mol_hash(mol_canonical_source(template))
+    assert mol_placeholders("a {{x}} and {{y}}").len() == 2
+    // duplicate node names
+    assert mol_test_refused("{\"schema\":1,\"name\":\"dup\",\"nodes\":[{\"name\":\"a\",\"title\":\"A\"},{\"name\":\"a\",\"title\":\"B\"}]}")
+    // undeclared placeholder
+    assert mol_test_refused("{\"schema\":1,\"name\":\"ghost\",\"nodes\":[{\"name\":\"a\",\"title\":\"Do {{ghost}}\"}]}")
+    // blocking cycle
+    assert mol_test_refused("{\"schema\":1,\"name\":\"cyc\",\"nodes\":[{\"name\":\"a\",\"title\":\"A\"},{\"name\":\"b\",\"title\":\"B\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"relation\":\"blocks\"},{\"from\":\"b\",\"to\":\"a\",\"relation\":\"blocks\"}]}")
+    // parent cycle
+    assert mol_test_refused("{\"schema\":1,\"name\":\"pcyc\",\"nodes\":[{\"name\":\"a\",\"title\":\"A\",\"parent\":\"b\"},{\"name\":\"b\",\"title\":\"B\",\"parent\":\"a\"}]}")
+    // unknown edge endpoint, unknown relation, wrong schema, no nodes
+    assert mol_test_refused("{\"schema\":1,\"name\":\"bad\",\"nodes\":[{\"name\":\"a\",\"title\":\"A\"}],\"edges\":[{\"from\":\"a\",\"to\":\"zz\",\"relation\":\"blocks\"}]}")
+    assert mol_test_refused("{\"schema\":1,\"name\":\"bad\",\"nodes\":[{\"name\":\"a\",\"title\":\"A\"}],\"edges\":[{\"from\":\"a\",\"to\":\"a\",\"relation\":\"nonsense\"}]}")
+    assert mol_test_refused("{\"schema\":2,\"name\":\"bad\",\"nodes\":[{\"name\":\"a\",\"title\":\"A\"}]}")
+    assert mol_test_refused("{\"schema\":1,\"name\":\"bad\",\"nodes\":[]}")
+    // not JSON at all
+    assert mol_test_refused("not json")
+}
+
+test "molecule bindings keep defaults, refuse duplicates and never leave a placeholder" {
+    let template = mol_decode_template(mol_test_source())?
+    // a value containing '=' survives the split
+    let bound = mol_bind(template.clone(), ["area=auth=core"])?
+    let bindings_json = mol_bindings_json(bound.bindings.clone())
+    assert bindings_json.contains("\"area\":\"auth=core\"")
+    assert bindings_json.contains("\"owner\":\"nobody\"")
+    let first = match bound.nodes.get_cloned(0) {
+        .Some(n) => n.title.clone()
+        .None => ""
+    }
+    assert first == "Design auth=core"
+    let desc = match bound.nodes.get_cloned(0) {
+        .Some(n) => n.description.clone()
+        .None => ""
+    }
+    assert desc == "owned by nobody"
+    // a required variable with no supplied value refuses
+    let missing = try {
+        let _ = mol_bind(template.clone(), [])?
+        false
+    } catch {
+        _ => true
+    }
+    assert missing
+    // duplicate and malformed bindings refuse
+    let dup = try {
+        let _ = mol_parse_bindings(["area=a", "area=b"])?
+        false
+    } catch {
+        _ => true
+    }
+    assert dup
+    let no_eq = try {
+        let _ = mol_parse_bindings(["area"])?
+        false
+    } catch {
+        _ => true
+    }
+    assert no_eq
+    // an unbound placeholder must never reach task text
+    let leftover = try {
+        let _ = mol_interpolate("do {{ghost}}", bound.bindings.clone())?
+        false
+    } catch {
+        _ => true
+    }
+    assert leftover
+    assert mol_fingerprint("abc", bound.bindings.clone()) == mol_fingerprint("abc", bound.bindings.clone())
+}
+
+test "molecule store registers, previews and instantiates idempotently with provenance" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-mol-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let now: i64 = 1000
+        let source = mol_test_source()
+        let first = mol_register_template(ws, source.clone())?
+        assert first.contains("\"already_existed\":false")
+        assert first.contains("\"node_count\":2")
+        assert first.contains("\"variable_count\":2")
+        let again = mol_register_template(ws, source)?
+        assert again.contains("\"already_existed\":true")
+        assert mol_list_templates(ws)?.contains("\"name\":\"feature-slice\"")
+        assert mol_show_template(ws, "feature-slice")?.contains("\"source\"")
+        let preview = mol_preview(ws, "feature-slice", ["area=auth"])?
+        assert preview.contains("Design auth")
+        assert preview.contains("\"owner\":\"nobody\"")
+        // the preview wrote no instance
+        assert mol_ledger_load(ws)?.instances.len() == 0
+        let created = mol_instantiate(ws, "feature-slice", ["area=auth"], "key-1", now)?
+        assert created.contains("\"already_existed\":false")
+        assert created.contains("\"node\":\"design\"")
+        let repeat_call = mol_instantiate(ws, "feature-slice", ["area=auth"], "key-1", now + 5)?
+        assert repeat_call.contains("\"already_existed\":true")
+        let ledger = mol_ledger_load(ws)?
+        assert ledger.instances.len() == 1
+        assert ledger.provenance.len() == 2
+        let design_id = mol_test_node_task_id(ledger.clone(), "design") ?? ""
+        let build_id = mol_test_node_task_id(ledger.clone(), "build") ?? ""
+        let instance_id = mol_test_instance_id(ledger.clone()) ?? ""
+        assert design_id != ""
+        assert build_id != ""
+        assert instance_id != ""
+        assert mol_show_instance(ws, instance_id.clone())?.contains("\"template_name\":\"feature-slice\"")
+        assert mol_instance_tasks(ws, instance_id.clone())?.contains(build_id.clone())
+        assert mol_provenance_of_task(ws, build_id.clone())?.contains("\"node\":\"build\"")
+        assert mol_provenance_of_task(ws, "bk-nobody")?.contains("\"found\":false")
+        // the tasks landed in the blooddb store with edges, parent and labels wired
+        let store = wisp_db_open(ws)?
+        let found_opt = bdb_get_task(store, build_id.clone()) catch { _ => .None }
+        let root_opt = bdb_get_task(store, design_id.clone()) catch { _ => .None }
+        let found = found_opt ?? wisp_test_task("bk-missing", TaskKind.DefaultTask, now)
+        let root = root_opt ?? wisp_test_task("bk-missing", TaskKind.DefaultTask, now)
+        bdb_close_quiet(move store)
+        assert found.id == build_id
+        assert found.title == "Build auth"
+        assert found.labels.contains("molecule")
+        assert found.labels.contains("feature-slice")
+        assert root.labels.contains("plan")
+        assert root.priority == 2
+        let parent_id = match found.parent_id {
+            .Some(p) => p
+            .None => ""
+        }
+        assert parent_id == design_id
+        let rel_target = match found.relationships.get_cloned(0) {
+            .Some(r) => r.target_id.clone()
+            .None => ""
+        }
+        assert rel_target == design_id
+        // unknown template or instance is an error, never an empty answer
+        let unknown_template = try {
+            let _ = mol_preview(ws, "no-such-template", ["area=x"])?
+            false
+        } catch {
+            _ => true
+        }
+        assert unknown_template
+        let unknown_instance = try {
+            let _ = mol_instance_tasks(ws, "mol-nope")?
+            false
+        } catch {
+            _ => true
+        }
+        assert unknown_instance
+    }
+}

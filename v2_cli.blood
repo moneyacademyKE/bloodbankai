@@ -1,0 +1,334 @@
+namespace bloodbankai
+
+// CLI surface over `blooddb_v2.blood` Format-2 Git-for-agent-memory verbs.
+//
+// Owns the `<workspace>/v2.bdb` file path so the operator never types it, and
+// translates every `Bdb2Error` into a plain-text refusal. Prefix: `v2cli_`.
+
+/// Drop the verb at `args[0]`, returning the remaining arguments.
+priv fn v2cli_drop_first(args: Vec<str>) -> Vec<str> {
+    if args.len() <= 1 {
+        return Vec.new<str>()
+    }
+    args.slice(1, args.len())
+}
+
+/// Positional arguments only: any `--flag value` pair is skipped.
+priv fn v2cli_positionals(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += 2
+        } else {
+            out.push(args[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Value following `--flag`, or `fallback` when the flag is absent.
+priv fn v2cli_flag_or(args: Vec<str>, name: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == name {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    fallback.clone()
+}
+
+/// Run one raw `blooddb` command, mapping every failure to a plain message.
+///
+/// Needed because `blooddb`'s `merge` parser spells its target `--branch TARGET`,
+/// while `bdb2_merge_json_fields` forwards a `--into` flag the parser rejects.
+priv fn v2cli_run(argv: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        try {
+            blooddb.command_ms(argv.view_of(), false, 5000)?
+            let raw = std.sys.Stdio.CaptureControl.stdout_bytes()
+            .Ok(std.text.from_utf8_slice(raw)?)
+        } catch {
+            blooddb.Error { code, details, .. } => {
+                let msg = if details.is_empty() { code.clone() } else { "${code}: ${details}" }
+                .Err(msg)
+            }
+            std.sys.IoError { path, .. } => .Err("i/o error: ${path}".clone())
+            std.os.Errno { .. } => .Err("os errno during blooddb command".clone())
+            std.Malformed { .. } => .Err("blooddb output was not valid UTF-8".clone())
+        }
+    }
+}
+
+/// `branch create NAME [--snapshot S]`
+priv fn v2cli_branch_verb(db: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let usage = "usage: branch create <name> [--snapshot <snapshot>]"
+    if args.is_empty() {
+        return .Err(usage.clone())
+    }
+    if !(args[0] == "create") {
+        return .Err("unknown branch subcommand: ${args[0]}".clone())
+    }
+    let pos = v2cli_positionals(args.clone())
+    if pos.len() < 2 {
+        return .Err(usage.clone())
+    }
+    let snap = v2cli_flag_or(args, "--snapshot", "".clone())
+    try {
+        .Ok(bdb2_branch_create(db, pos[1].clone(), snap)?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+    }
+}
+
+/// `snapshot create NAME`
+priv fn v2cli_snapshot_verb(db: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let usage = "usage: snapshot create <name>"
+    if args.is_empty() {
+        return .Err(usage.clone())
+    }
+    if !(args[0] == "create") {
+        return .Err("unknown snapshot subcommand: ${args[0]}".clone())
+    }
+    let pos = v2cli_positionals(args)
+    if pos.len() < 2 {
+        return .Err(usage.clone())
+    }
+    try {
+        .Ok(bdb2_snapshot_create(db, pos[1].clone())?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+    }
+}
+
+/// `diff FROM TO`
+priv fn v2cli_diff_verb(db: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let pos = v2cli_positionals(args)
+    if pos.len() < 2 {
+        return .Err("usage: diff <from-branch> <to-branch>".clone())
+    }
+    try {
+        .Ok(bdb2_diff(db, pos[0].clone(), pos[1].clone())?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+    }
+}
+
+/// `merge SOURCE [--into TARGET]`
+priv fn v2cli_merge_verb(db: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let pos = v2cli_positionals(args.clone())
+    if pos.is_empty() {
+        return .Err("usage: merge <source-branch> [--into <target-branch>]".clone())
+    }
+    let into = v2cli_flag_or(args, "--into", "".clone())
+    if !into.is_empty() {
+        return v2cli_run(["merge", db.clone(), pos[0].clone(), "--json-fields", "--branch", into])
+    }
+    try {
+        .Ok(bdb2_merge_json_fields(db, pos[0].clone(), into)?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+    }
+}
+
+/// `search-v2 QUERY [--branch B] [--snapshot S]`
+priv fn v2cli_search_verb(db: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let pos = v2cli_positionals(args.clone())
+    if pos.is_empty() {
+        return .Err("usage: search-v2 <query> [--branch <b>] [--snapshot <s>]".clone())
+    }
+    let branch = v2cli_flag_or(args.clone(), "--branch", "".clone())
+    let snap = v2cli_flag_or(args, "--snapshot", "".clone())
+    try {
+        .Ok(bdb2_search_text(db, pos[0].clone(), branch, snap)?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+    }
+}
+
+/// `put-v2 ID JSON [--branch B]`
+priv fn v2cli_put_verb(db: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let pos = v2cli_positionals(args.clone())
+    if pos.len() < 2 {
+        return .Err("usage: put-v2 <id> <json> [--branch <b>]".clone())
+    }
+    let branch = v2cli_flag_or(args, "--branch", "".clone())
+    try {
+        .Ok(bdb2_put(db, pos[0].clone(), pos[1].clone(), branch)?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+    }
+}
+
+/// `get-v2 ID [--branch B] [--snapshot S]`
+priv fn v2cli_get_verb(db: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let pos = v2cli_positionals(args.clone())
+    if pos.is_empty() {
+        return .Err("usage: get-v2 <id> [--branch <b>] [--snapshot <s>]".clone())
+    }
+    let branch = v2cli_flag_or(args.clone(), "--branch", "".clone())
+    let snap = v2cli_flag_or(args, "--snapshot", "".clone())
+    try {
+        .Ok(bdb2_get(db, pos[0].clone(), branch, snap)?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+    }
+}
+
+/// `verify-v2` — auto-initializes `<workspace>/v2.bdb` when it is missing.
+priv fn v2cli_verify_verb(db: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    try {
+        if !(std.sys.Fs.exists(db.clone())?) {
+            let _ = bdb2_init(db.clone())?
+        }
+        .Ok(bdb2_verify(db)?)
+    } catch {
+        Bdb2Error { message } => .Err(message)
+        std.sys.IoError { path, .. } => .Err("i/o error: ${path}")
+    }
+}
+
+/// Dispatch one `v2` CLI invocation against `<workspace>/v2.bdb`.
+///
+/// `.None` means "not mine": some other dispatcher owns the verb.
+/// `.Some(.Ok(body))` is the payload; `.Some(.Err(message))` is a refusal.
+pub fn v2cli_dispatch(workspace: str, args: Vec<str>) -> Option<Result<str, str>>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if args.is_empty() {
+        return .None
+    }
+    let verb = args[0].clone()
+    let rest = v2cli_drop_first(args)
+    let db = std.path.join(workspace.clone(), "v2.bdb")
+    if verb == "branch" {
+        return .Some(v2cli_branch_verb(db, rest))
+    }
+    if verb == "snapshot" {
+        return .Some(v2cli_snapshot_verb(db, rest))
+    }
+    if verb == "diff" {
+        return .Some(v2cli_diff_verb(db, rest))
+    }
+    if verb == "merge" {
+        return .Some(v2cli_merge_verb(db, rest))
+    }
+    if verb == "search-v2" {
+        return .Some(v2cli_search_verb(db, rest))
+    }
+    if verb == "put-v2" {
+        return .Some(v2cli_put_verb(db, rest))
+    }
+    if verb == "get-v2" {
+        return .Some(v2cli_get_verb(db, rest))
+    }
+    if verb == "verify-v2" {
+        return .Some(v2cli_verify_verb(db))
+    }
+    .None
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+priv fn v2cli_expect_ok(r: Option<Result<str, str>>) -> str {
+    if r is .Some(o) {
+        if o is .Ok(s) {
+            return s.clone()
+        }
+        return "<unexpected .Err>".clone()
+    }
+    "<unexpected .None>".clone()
+}
+
+priv fn v2cli_expect_err(r: Option<Result<str, str>>) -> str {
+    if r is .Some(o) {
+        if o is .Err(e) {
+            return e.clone()
+        }
+        return "".clone()
+    }
+    "".clone()
+}
+
+test "v2cli_dispatch returns None for verbs it does not own" {
+    provide { std.sys.Host } {
+        assert v2cli_dispatch("/tmp", Vec.new<str>()) is .None
+        assert v2cli_dispatch("/tmp", ["list"]) is .None
+        assert v2cli_dispatch("/tmp", ["create", "hi"]) is .None
+        assert v2cli_dispatch("/tmp", ["push"]) is .None
+    }
+}
+
+test "v2cli_dispatch runs the whole Format-2 branch/snapshot/diff/merge/search/get flow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-v2cli-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path().clone()
+        // verify-v2 auto-initializes a missing v2.bdb
+        let first_verify = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["verify-v2"]))
+        assert first_verify.len() > 0
+        // main gets the baseline document
+        let _ = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["put-v2", "task/bk-1", "{\"state\":\"open\",\"owner\":\"Sam\"}"]))
+        let _ = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["snapshot", "create", "baseline"]))
+        // agent-1 branches off the snapshot and edits owner only
+        let _ = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["branch", "create", "agent-1", "--snapshot", "baseline"]))
+        let _ = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["put-v2", "task/bk-1", "{\"state\":\"open\",\"owner\":\"Jo\"}", "--branch", "agent-1"]))
+        // main edits state only, so the 3-way json-field merge is non-conflicting
+        let _ = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["put-v2", "task/bk-1", "{\"state\":\"done\",\"owner\":\"Sam\"}"]))
+        let diff = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["diff", "main", "agent-1"]))
+        assert diff.contains("task/bk-1")
+        let _ = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["merge", "agent-1", "--into", "main"]))
+        let merged = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["get-v2", "task/bk-1"]))
+        assert merged.contains("Jo")
+        assert merged.contains("done")
+        // snapshot time-travel still sees the pre-merge baseline
+        let snap = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["get-v2", "task/bk-1", "--snapshot", "baseline"]))
+        assert snap.contains("Sam")
+        assert snap.contains("open")
+        let agent_view = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["get-v2", "task/bk-1", "--branch", "agent-1"]))
+        assert agent_view.contains("Jo")
+        // BM25 search on the live tip and on the snapshot
+        let hit_main = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["search-v2", "done"]))
+        assert hit_main.contains("task/bk-1")
+        let hit_snap = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["search-v2", "open", "--snapshot", "baseline"]))
+        assert hit_snap.contains("task/bk-1")
+        // integrity holds on the finished database
+        let last_verify = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["verify-v2"]))
+        assert last_verify.len() > 0
+    }
+}
+
+test "v2cli_dispatch refuses malformed verb shapes with plain text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-v2cli-err-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path().clone()
+        let _ = v2cli_expect_ok(v2cli_dispatch(ws.clone(), ["verify-v2"]))
+        let no_sub = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["branch"]))
+        assert no_sub.contains("usage")
+        let no_name = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["branch", "create"]))
+        assert no_name.contains("usage")
+        let bad_sub = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["snapshot", "nope", "x"]))
+        assert bad_sub.contains("snapshot")
+        let short_diff = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["diff", "main"]))
+        assert short_diff.contains("usage")
+        let no_query = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["search-v2"]))
+        assert no_query.contains("usage")
+        let no_json = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["put-v2", "task/bk-1"]))
+        assert no_json.contains("usage")
+        let no_id = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["get-v2"]))
+        assert no_id.contains("usage")
+        let no_source = v2cli_expect_err(v2cli_dispatch(ws.clone(), ["merge"]))
+        assert no_source.contains("usage")
+    }
+}

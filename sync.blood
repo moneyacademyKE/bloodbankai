@@ -1,0 +1,912 @@
+namespace bloodbankai
+
+// BloodBankai port of Bankai's sync seam:
+//   bankai/src/bankai/sync/trust.gleam
+//   bankai/src/bankai/sync/merge.gleam
+//   bankai/src/bankai/sync/conflicts.gleam
+//   bankai/src/bankai/sync/jsonl.gleam
+//   bankai/src/bankai/sync/trust_args.gleam
+//
+// Trust is *reuse*, not a re-implementation: key lifecycle and admission come
+// from `bloodunison` (`TrustPolicy`, `TrustedKey`, `KeyState`, `policy`,
+// `active`, `revoked`, `keys_admit`, `trust_refusal_name`). This module owns
+// only the Bankai-shaped verbs an operator types — upsert a validity window,
+// revoke, rotate with overlap — plus the merge / conflict / JSONL / argument
+// grammar around them.
+//
+// Deliberate divergences from the Gleam originals, each because the Blood side
+// makes the dependency unnecessary or the failure unreachable:
+//   * No `@external` FFI and no Mnesia. `trust.load`/`save` and
+//     `conflicts.record_conflict`/`list_conflicts`/`resolve_conflict`/
+//     `clear_conflicts` are Erlang calls into `bankai_replica_ffi` over Mnesia
+//     tables. BloodBankai persists through `blooddb`; those seams belong to the
+//     store owner, so the *pure* decisions are ported here (parse a detail line,
+//     choose a side, describe a conflict) and the durable I/O is not faked with
+//     a half-store.
+//   * `TrustPolicy` here is one struct, not Gleam's `RequireKeys | FixturesOnly`
+//     union: `bsync_keys_of` is a field read, and a policy with no keys admits
+//     nothing — the fail-closed behaviour Bankai's own `keys/1` already encoded.
+//   * No clock. `trust.gleam` reads `bankai/time.now()`; every ported verb takes
+//     an explicit timestamp, so rotation stays pure and testable.
+//   * One owned error shape (`BsyncError.message`) instead of Gleam's bare
+//     `String`: Blood refuses to raise a `str`, and one module-wide error keeps
+//     every `?` legal without a variant zoo.
+//   * `bsync_merge` returns tasks in first-seen order (local, then remote-only).
+//     Blood's map iteration order was never the reason for the Gleam sort-by-hash
+//     dance, so the dedupe keeps encounter order and the sort is retired.
+//   * `jsonl.load`'s integrity check is a `content_hash` shape gate here (64
+//     lowercase hex), not a recomputation of the canonical task digest: the
+//     digest is owned by `builder`, which is not ported. A truncated or non-hex
+//     hash is still rejected rather than half-loaded.
+
+// ── The module's one error ─────────────────────────────────────────────────
+
+pub struct BsyncError {
+    pub message: str,
+}
+
+pub fn bsync_error(message: str) -> BsyncError {
+    BsyncError { message: message.clone() }
+}
+
+pub fn bsync_error_message(e: BsyncError) -> str {
+    e.message.clone()
+}
+
+// ── Trust: key lifecycle on top of bloodunison ─────────────────────────────
+
+/// Legacy keys carry no expiry metadata, so migration preserves their access.
+/// Same i64-ceiling sentinel as `bloodunison.never`, named for the sync caller.
+pub const bsync_no_expiry: i64 = 9223372036854775807
+
+/// A signer from its canonical id alone. `keys_admit` consults only the stable
+/// id; Bankai's replica and gate signatures are Ed25519 and never enter
+/// `bloodunison`'s HMAC evidence admission, so the secret is deliberately empty.
+pub fn bsync_signer(signer_id: str) -> bloodunison.Signer {
+    bloodunison.new_signer(signer_id, "")
+}
+
+/// The policy's key entries, in consultation order (the first entry claiming an
+/// id wins, so a rotation list is ordered on purpose).
+pub fn bsync_keys_of(pol: bloodunison.TrustPolicy) -> Vec<bloodunison.TrustedKey> {
+    pol.keys.clone()
+}
+
+/// Every entry except the ones claiming `signer_id`.
+pub fn bsync_without_signer(
+    pol: bloodunison.TrustPolicy,
+    signer_id: str,
+) -> Vec<bloodunison.TrustedKey> {
+    let keys = bsync_keys_of(pol)
+    let out = Vec.with_capacity<bloodunison.TrustedKey>(keys.len())
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i].signer.id != signer_id {
+            out.push(keys[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Admit a signer at an explicit wall-clock nanosecond timestamp, reporting the
+/// refusal as bloodunison's stable machine name rather than prose.
+pub fn bsync_admit_key(
+    pol: bloodunison.TrustPolicy,
+    signer_id: str,
+    now: i64,
+) -> Result<(), BsyncError> {
+    let keys = bsync_keys_of(pol)
+    match bloodunison.keys_admit(keys.view_of(), signer_id, now) {
+        .Ok(_) => .Ok(()),
+        .Err(refusal) => .Err(bsync_error(bloodunison.trust_refusal_name(refusal))),
+    }
+}
+
+/// Replace every state for a signer with one explicit active window. An
+/// operator's explicit upsert may re-admit a previously revoked key; the window
+/// it supplies is the whole story.
+pub fn bsync_upsert_active(
+    pol: bloodunison.TrustPolicy,
+    signer_id: str,
+    since: i64,
+    until: i64,
+) -> Result<bloodunison.TrustPolicy, BsyncError> {
+    if !(since >= 0 && until > since) {
+        return .Err(bsync_error("trust validity window requires 0 <= since < until"))
+    }
+    let retained = bsync_without_signer(pol, signer_id)
+    let keys = Vec.with_capacity<bloodunison.TrustedKey>(retained.len() + 1)
+    keys.push(bloodunison.active(bsync_signer(signer_id), since, until))
+    let i: u64 = 0
+    while i < retained.len() {
+        keys.push(retained[i].clone())
+        i += 1
+    }
+    .Ok(bloodunison.policy(keys))
+}
+
+/// Replace every state for a signer with a revocation tombstone.
+pub fn bsync_revoke(pol: bloodunison.TrustPolicy, signer_id: str) -> bloodunison.TrustPolicy {
+    let retained = bsync_without_signer(pol, signer_id)
+    let keys = Vec.with_capacity<bloodunison.TrustedKey>(retained.len() + 1)
+    keys.push(bloodunison.revoked(bsync_signer(signer_id)))
+    let i: u64 = 0
+    while i < retained.len() {
+        keys.push(retained[i].clone())
+        i += 1
+    }
+    bloodunison.policy(keys)
+}
+
+/// Rotate an active signer to a different key with a bounded overlap. The old
+/// key never gains validity beyond its existing expiry; the new key starts now.
+/// A revoked old key is refused — rotation is not a resurrection path.
+pub fn bsync_rotate(
+    pol: bloodunison.TrustPolicy,
+    old_id: str,
+    new_id: str,
+    now: i64,
+    overlap: i64,
+    new_until: i64,
+) -> Result<bloodunison.TrustPolicy, BsyncError> {
+    if old_id == new_id {
+        return .Err(bsync_error("sync rotation requires distinct old and new keys"))
+    }
+    if !(overlap >= 0 && new_until > now) {
+        return .Err(bsync_error(
+            "sync rotation requires overlap >= 0 and new expiry > now",
+        ))
+    }
+    let keys = bsync_keys_of(pol)
+    let old_key = match bloodunison.keys_admit(keys.view_of(), old_id, now) {
+        .Ok(found) => found,
+        .Err(refusal) => return .Err(bsync_error(bloodunison.trust_refusal_name(refusal))),
+    }
+    match old_key.state {
+        bloodunison.KeyState.Revoked => .Err(bsync_error(bloodunison.trust_refusal_name(
+            bloodunison.TrustRefusal.KeyRevoked(old_id.clone()),
+        ))),
+        bloodunison.KeyState.Active(old_since, old_until) => {
+            let old_expiry = if old_until < now + overlap { old_until } else { now + overlap }
+            let retained = bsync_without_signer(pol, old_id)
+            let out = Vec.with_capacity<bloodunison.TrustedKey>(retained.len() + 2)
+            out.push(bloodunison.active(bsync_signer(old_id), old_since, old_expiry))
+            out.push(bloodunison.active(bsync_signer(new_id), now, new_until))
+            let i: u64 = 0
+            while i < retained.len() {
+                if retained[i].signer.id != new_id {
+                    out.push(retained[i].clone())
+                }
+                i += 1
+            }
+            .Ok(bloodunison.policy(out))
+        }
+    }
+}
+
+@derive(Copy)
+pub struct BsyncKeyStatus {
+    pub admits: bool
+    pub revoked: bool,
+}
+
+/// Current admissibility plus whether the key carries an explicit tombstone.
+/// Two answers, because "expired" and "revoked on purpose" are different
+/// operator stories and a caller must be able to tell them apart.
+pub fn bsync_key_status_at(
+    pol: bloodunison.TrustPolicy,
+    signer_id: str,
+    now: i64,
+) -> BsyncKeyStatus {
+    let keys = bsync_keys_of(pol)
+    let revoked = false
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i].signer.id == signer_id && keys[i].state == bloodunison.KeyState.Revoked {
+            revoked = true
+        }
+        i += 1
+    }
+    BsyncKeyStatus { admits: bsync_admit_key(pol, signer_id, now).is_ok(), revoked: revoked }
+}
+
+// ── Merge: content-addressed union with honest conflicts ───────────────────
+
+/// A real conflict is ONLY the same task id diverged to two different content
+/// hashes. Distinct hashes union cleanly, because a hash *is* the version.
+pub struct BsyncConflict {
+    pub id: str
+    pub local_hash: str
+    pub remote_hash: str,
+    /// The fork point, when the recording layer could derive it. This pure set
+    /// merge has no ancestry and honestly records `.None`.
+    pub base: Option<str>,
+}
+
+pub struct BsyncMergeResult {
+    pub tasks: Vec<Task>
+    pub conflicts: Vec<BsyncConflict>,
+}
+
+/// Merge two task sets. Distinct hashes union; same-id-different-hash is a
+/// conflict, surfaced and never silently overwritten.
+pub fn bsync_merge(local: Vec<Task>, remote: Vec<Task>) -> BsyncMergeResult {
+    let all = Vec.with_capacity<Task>(local.len() + remote.len())
+    let i: u64 = 0
+    while i < local.len() {
+        all.push(local[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < remote.len() {
+        all.push(remote[j].clone())
+        j += 1
+    }
+    BsyncMergeResult {
+        tasks: bsync_dedupe_by_hash(all),
+        conflicts: bsync_id_conflicts(local, remote),
+    }
+}
+
+/// Canonical conflict detail line. Recording and resolving share this exact
+/// shape, so a durable record is always machine-resolvable. The optional
+/// `base=` token carries the fork point; its absence still parses, because the
+/// base is a fact about the fork and not a key of it.
+pub fn bsync_conflict_detail(conflict: BsyncConflict) -> str {
+    let base = match conflict.base {
+        .Some(hash) => " base=${hash}",
+        .None => "",
+    }
+    "task=${conflict.id} local=${conflict.local_hash} remote=${conflict.remote_hash}${base}"
+}
+
+/// True when no task id diverged across the two sides.
+pub fn bsync_clean_merge(local: Vec<Task>, remote: Vec<Task>) -> bool {
+    bsync_id_conflicts(local, remote).is_empty()
+}
+
+fn bsync_dedupe_by_hash(tasks: Vec<Task>) -> Vec<Task> {
+    let seen = Set.new<str>()
+    let out = Vec.new<Task>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let key = bloodunison.hash_to_hex(tasks[i].content_hash)
+        if !seen.contains(key) {
+            seen.insert(key.clone())
+            out.push(tasks[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// One conflict per task id, in local order. The id set is what makes this a
+/// set merge: a duplicate `id` on one side cannot manufacture two conflicts.
+fn bsync_id_conflicts(local: Vec<Task>, remote: Vec<Task>) -> Vec<BsyncConflict> {
+    let out = Vec.new<BsyncConflict>()
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    while i < local.len() {
+        let mine = local[i].clone()
+        let j: u64 = 0
+        while j < remote.len() {
+            if remote[j].id == mine.id && !bloodunison.hash_equal(mine.content_hash, remote[j].content_hash) {
+                if !seen.contains(mine.id) {
+                    seen.insert(mine.id.clone())
+                    out.push(BsyncConflict {
+                        id: mine.id.clone(),
+                        local_hash: bloodunison.hash_to_hex(mine.content_hash),
+                        remote_hash: bloodunison.hash_to_hex(remote[j].content_hash),
+                        base: .None,
+                    })
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+// ── Conflicts: durable record shape and operator resolution ────────────────
+
+/// A conflict is evidence, not a task state: it outlives any materialization.
+pub struct BsyncConflictRecord {
+    pub id: str
+    pub timestamp: i64
+    pub author: str
+    pub detail: str,
+}
+
+/// Which side of a recorded merge conflict becomes the authoritative head.
+@derive(Copy)
+pub enum BsyncSide {
+    KeepLocal
+    KeepRemote
+}
+
+pub fn bsync_parse_side(raw: str) -> Result<BsyncSide, BsyncError> {
+    if raw == "local" {
+        return .Ok(BsyncSide.KeepLocal)
+    }
+    if raw == "remote" {
+        return .Ok(BsyncSide.KeepRemote)
+    }
+    .Err(bsync_error("conflict side must be 'local' or 'remote', got: ${raw}"))
+}
+
+pub struct BsyncConflictSides {
+    pub task: str
+    pub local: str
+    pub remote: str,
+    /// The fork point the record carried, when it carried one. Absent on legacy
+    /// records and pure file merges — the sides alone remain sufficient.
+    pub base: Option<str>,
+}
+
+/// The value of `key=value` in a detail line, ignoring empty values.
+fn bsync_field_value(tokens: [str], key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let pair = tokens[i].split("=")
+        if pair.len() == 2 && pair[0] == key && !pair[1].is_empty() {
+            return .Some(pair[1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The sync path records `task=<id> local=<hash> remote=<hash> [base=<hash>]`.
+/// Anything else (legacy or free-form) is not a merge conflict and cannot be
+/// auto-resolved.
+pub fn bsync_parse_conflict_sides(detail: str, not_a_conflict: BsyncError) -> Result<BsyncConflictSides, BsyncError> {
+    let tokens = detail.split(" ")
+    if bsync_field_value(tokens.view_of(), "task") is .Some(task_id) {
+        if bsync_field_value(tokens.view_of(), "local") is .Some(local_hash) {
+            if bsync_field_value(tokens.view_of(), "remote") is .Some(remote_hash) {
+                return .Ok(BsyncConflictSides {
+                    task: task_id,
+                    local: local_hash,
+                    remote: remote_hash,
+                    base: bsync_field_value(tokens.view_of(), "base"),
+                })
+            }
+        }
+    }
+    .Err(not_a_conflict.clone())
+}
+
+/// The hash the operator's chosen side promotes. Pure: promotion itself is the
+/// authority's job (`authority.promote_version` has no Blood owner yet), and the
+/// record is deleted only after the chosen version is the authoritative head —
+/// deleting first would destroy the only proof of the fork.
+pub fn bsync_chosen_hex(sides: BsyncConflictSides, keep: BsyncSide) -> str {
+    match keep {
+        BsyncSide.KeepLocal => sides.local.clone(),
+        BsyncSide.KeepRemote => sides.remote.clone(),
+    }
+}
+
+/// The chosen version must belong to the conflicted task, or the resolution is
+/// aimed at the wrong fork.
+pub fn bsync_resolution_target(
+    sides: BsyncConflictSides,
+    chosen_task_id: str,
+) -> Result<(), BsyncError> {
+    if chosen_task_id == sides.task {
+        return .Ok(())
+    }
+    .Err(bsync_error(
+        "chosen version belongs to task ${chosen_task_id}, not the conflicted task ${sides.task}",
+    ))
+}
+
+/// Find a recorded conflict by id — the read half of resolution.
+pub fn bsync_find_conflict(
+    records: Vec<BsyncConflictRecord>,
+    conflict_id: str,
+) -> Result<BsyncConflictRecord, BsyncError> {
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].id == conflict_id {
+            return .Ok(records[i].clone())
+        }
+        i += 1
+    }
+    .Err(bsync_error("unknown conflict: ${conflict_id}"))
+}
+
+// ── JSONL: one record per line, honest about every failure ─────────────────
+
+// `jsonl.gleam` owns two things: the on-disk *convention* (one record per line,
+// each terminated by "\n", so `wc -l` / `tail` / `jq` agree) and the rule that a
+// file which exists but cannot be read is an Error, never an empty store. The
+// per-field Task <-> JSON mapping belongs to `bankai/serde.gleam`, which has no
+// Blood owner yet; this module owns the line shape and the read/write
+// discipline, and takes already-rendered record lines.
+
+/// Render record lines as JSONL text. An empty set writes an empty body; a
+/// non-empty one ends with exactly one trailing newline (Bankai BUG-09: an
+/// unterminated last line makes line-oriented tools undercount).
+pub fn bsync_jsonl_body(lines: Vec<str>) -> str {
+    if lines.is_empty() {
+        return ""
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Split a JSONL body into records, dropping whitespace-only lines. A body that
+/// is empty or all whitespace yields no records.
+pub fn bsync_jsonl_lines(body: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = body.split("\n")
+    let i: u64 = 0
+    while i < raw.len() {
+        let line = raw[i].trim()
+        if !line.is_empty() {
+            out.push(line.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// A 64-character lowercase hex string — the canonical rendering of a
+/// `bloodunison.Hash` via `hash_to_hex`. Pinned here so a corrupt snapshot is
+/// rejected instead of half-loaded.
+pub fn bsync_is_hash_hex(text: str) -> bool {
+    if text.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 64 {
+        let c = text.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let lower = c >= 97u8 && c <= 102u8
+        if !(digit || lower) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Write JSONL as a deterministic full rewrite. An unwritable path is the
+/// operation's error, named with the path — a silently dropped durable write is
+/// the bug this seam exists to prevent.
+pub fn bsync_flush_lines(lines: Vec<str>, path: str) -> Result<(), BsyncError> needs { std.sys.Fs } {
+    let body = bsync_jsonl_body(lines)
+    let wrote = try {
+        std.sys.write_text(path, body)?
+    } catch {
+        _ => return .Err(bsync_error("could not write ${path}"))
+    }
+    .Ok(wrote)
+}
+
+/// Load record lines from a JSONL file. A missing file or empty body yields no
+/// records; an existing file that cannot be read is an Error, never an empty
+/// store.
+pub fn bsync_load_lines(path: str) -> Result<Vec<str>, BsyncError> needs { std.sys.Fs } {
+    let body = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let present = try {
+                std.sys.Fs.exists(path)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if present {
+                return .Err(bsync_error("tasks file exists but could not be read: ${path}"))
+            }
+            return .Ok(Vec.new<str>())
+        }
+        _ => return .Err(bsync_error("tasks file is not valid UTF-8 text: ${path}")),
+    }
+    .Ok(bsync_jsonl_lines(body))
+}
+
+/// Ensure the `.bankai/` directory exists.
+pub fn bsync_ensure_dir(path: str) -> Result<(), BsyncError> needs { std.sys.Fs } {
+    let made = try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        _ => return .Err(bsync_error("could not create directory ${path}"))
+    }
+    .Ok(made)
+}
+
+// ── trust_args: one owner of the flag grammar ──────────────────────────────
+
+/// One owner of the `--expires-at` value grammar: an integer nanosecond
+/// timestamp, with the error sentence stated exactly once.
+fn bsync_expiry_value(raw: str) -> Result<i64, BsyncError> {
+    let value = try {
+        std.num.parse_i64(raw)?
+    } catch {
+        _ => return .Err(bsync_error("expires-at must be an integer nanosecond timestamp")),
+    }
+    .Ok(value)
+}
+
+/// Value of `flag` in `args`, or `fallback`. The flag's own error sentence is
+/// the caller's, so a bad value and a missing value stay distinguishable.
+fn bsync_flag_i64(
+    args: [str],
+    flag: str,
+    fallback: i64,
+    bad_value: BsyncError,
+) -> Result<i64, BsyncError> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            let next = i + 1
+            if next >= args.len() {
+                return .Err(bad_value.clone())
+            }
+            let parsed = try {
+                std.num.parse_i64(args[next])?
+            } catch {
+                _ => return .Err(bad_value.clone()),
+            }
+            return .Ok(parsed)
+        }
+        i += 1
+    }
+    .Ok(fallback)
+}
+
+@derive(Copy)
+pub struct BsyncTrustArgs {
+    pub expires_at: i64,
+}
+
+@derive(Copy)
+pub struct BsyncRotationArgs {
+    pub overlap: i64
+    pub expires_at: i64,
+}
+
+const bsync_trust_usage: str = "usage: sync trust <public-key> [--expires-at NS]"
+const bsync_rotate_usage: str = "usage: sync rotate <old-key> <new-key> [--overlap NS] [--expires-at NS]"
+
+/// Every flag must be one this command knows; an unknown token is a usage error,
+/// not a key quietly ignored.
+fn bsync_flag_known(token: str, known: [str]) -> bool {
+    let i: u64 = 0
+    while i < known.len() {
+        if known[i] == token {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bsync_only_flags(args: [str], known: [str], usage: BsyncError) -> Result<(), BsyncError> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].starts_with("--") && !bsync_flag_known(args[i], known) {
+            return .Err(usage.clone())
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+pub fn bsync_expiry_args(args: Vec<str>) -> Result<BsyncTrustArgs, BsyncError> {
+    let usage = bsync_error(bsync_trust_usage)
+    match bsync_only_flags(args.view_of(), ["--expires-at"], usage) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let expires_at = match bsync_flag_i64(
+        args.view_of(),
+        "--expires-at",
+        bsync_no_expiry,
+        bsync_error("expires-at must be an integer nanosecond timestamp"),
+    ) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(BsyncTrustArgs { expires_at: expires_at })
+}
+
+pub fn bsync_rotation_args(args: Vec<str>) -> Result<BsyncRotationArgs, BsyncError> {
+    let usage = bsync_error(bsync_rotate_usage)
+    match bsync_only_flags(args.view_of(), ["--overlap", "--expires-at"], usage) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let overlap = match bsync_flag_i64(
+        args.view_of(),
+        "--overlap",
+        0,
+        bsync_error("overlap must be an integer"),
+    ) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e),
+    }
+    let expires_at = match bsync_flag_i64(
+        args.view_of(),
+        "--expires-at",
+        bsync_no_expiry,
+        bsync_error("expires-at must be an integer nanosecond timestamp"),
+    ) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(BsyncRotationArgs { overlap: overlap, expires_at: expires_at })
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────
+
+fn bsync_test_task(id: str, hash_seed: str) -> Task {
+    Task {
+        id: id.clone()
+        title: "task ${id}"
+        description: ""
+        status: TaskStatus.Open
+        assignee: .None
+        priority: 0
+        created_at: 1
+        updated_at: 1
+        relationships: []
+        labels: []
+        content_hash: bloodunison.hash_str(hash_seed)
+        parent_id: .None
+        kind: TaskKind.DefaultTask
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    }
+}
+
+test "bsync trust: upsert windows, admission, and refusal names" {
+    let base = bloodunison.policy([])
+    let pol = match bsync_upsert_active(base, "key-a", 100, 200) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    assert bsync_keys_of(pol).len() == 1
+    assert bsync_admit_key(pol, "key-a", 100).is_ok()
+    assert bsync_admit_key(pol, "key-a", 199).is_ok()
+    assert bsync_admit_key(pol, "key-a", 200).is_err()
+    assert bsync_admit_key(pol, "key-b", 150).is_err()
+    match bsync_admit_key(pol, "key-a", 500) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "key_expired:key-a",
+    }
+    // A bad window is refused, not silently clamped.
+    assert bsync_upsert_active(pol, "key-a", 200, 100).is_err()
+    assert bsync_upsert_active(pol, "key-a", -1, 100).is_err()
+    // Upsert replaces, never duplicates.
+    let updated = match bsync_upsert_active(pol, "key-a", 50, 500) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    assert bsync_keys_of(updated).len() == 1
+    assert bsync_admit_key(updated, "key-a", 300).is_ok()
+    // Other signers survive an upsert untouched.
+    let two = match bsync_upsert_active(updated, "key-b", 0, 10) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    assert bsync_keys_of(two).len() == 2
+}
+
+test "bsync revoke tombstones and reports both facts" {
+    let windowed = match bsync_upsert_active(bloodunison.policy([]), "key-a", 10, 20) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    let dead = bsync_revoke(windowed, "key-a")
+    assert bsync_keys_of(dead).len() == 1
+    let status = bsync_key_status_at(dead, "key-a", 15)
+    assert !status.admits
+    assert status.revoked
+    let live = bsync_key_status_at(windowed, "key-a", 15)
+    assert live.admits
+    assert !live.revoked
+    // An explicit upsert may re-admit a revoked key — operator authority.
+    let revived = match bsync_upsert_active(dead, "key-a", 30, 60) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    assert bsync_admit_key(revived, "key-a", 40).is_ok()
+    assert !bsync_key_status_at(revived, "key-a", 40).revoked
+}
+
+test "bsync rotate bounds the old window and starts the new key now" {
+    let pol = match bsync_upsert_active(bloodunison.policy([]), "old", 0, 1000) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    let rotated = match bsync_rotate(pol, "old", "new", 100, 50, 900) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    assert bsync_keys_of(rotated).len() == 2
+    // Old key keeps the overlap, and never a nanosecond past its own expiry.
+    assert bsync_admit_key(rotated, "old", 149).is_ok()
+    assert bsync_admit_key(rotated, "old", 150).is_err()
+    // New key is live from `now`.
+    assert bsync_admit_key(rotated, "new", 100).is_ok()
+    assert bsync_admit_key(rotated, "new", 899).is_ok()
+    assert bsync_admit_key(rotated, "new", 900).is_err()
+    // Distinct keys, sane window, an old key that exists.
+    assert bsync_rotate(pol, "old", "old", 100, 0, 900).is_err()
+    assert bsync_rotate(pol, "old", "new", 100, -1, 900).is_err()
+    assert bsync_rotate(pol, "old", "new", 100, 0, 99).is_err()
+    assert bsync_rotate(pol, "ghost", "new", 100, 0, 900).is_err()
+}
+
+test "bsync rotate refuses a revoked old key" {
+    let pol = match bsync_upsert_active(bloodunison.policy([]), "old", 0, 1000) {
+        .Ok(p) => p,
+        .Err(_) => return assert false,
+    }
+    let dead = bsync_revoke(pol, "old")
+    match bsync_rotate(dead, "old", "new", 100, 0, 900) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "key_revoked:old",
+    }
+}
+
+test "bsync merge unions distinct hashes and surfaces real forks" {
+    let a = bsync_test_task("bk-1", "a")
+    let b = bsync_test_task("bk-2", "b")
+    let same_b = bsync_test_task("bk-2", "b")
+    let clean = bsync_merge([a.clone()], [b.clone(), same_b.clone()])
+    // bk-2 agrees on both sides, so it dedupes to one entry.
+    assert clean.tasks.len() == 2
+    assert clean.conflicts.is_empty()
+    assert bsync_clean_merge([a.clone()], [b.clone()])
+
+    // Same id, different hash: a fork, never a silent overwrite.
+    let b_forked = bsync_test_task("bk-2", "b-forked")
+    let forked = bsync_merge([a.clone(), b.clone()], [b_forked.clone()])
+    assert forked.conflicts.len() == 1
+    assert forked.tasks.len() == 3
+    let conflict = forked.conflicts[0].clone()
+    assert conflict.id == "bk-2"
+    assert conflict.local_hash == bloodunison.hash_to_hex(b.content_hash)
+    assert conflict.remote_hash == bloodunison.hash_to_hex(b_forked.content_hash)
+    assert conflict.base.is_none()
+    assert !bsync_clean_merge([b], [b_forked])
+}
+
+test "bsync conflict detail round-trips through the parser" {
+    let with_base = BsyncConflict {
+        id: "bk-9"
+        local_hash: "aaa"
+        remote_hash: "bbb"
+        base: .Some("ccc"),
+    }
+    let line = bsync_conflict_detail(with_base)
+    assert line == "task=bk-9 local=aaa remote=bbb base=ccc"
+    let sides = match bsync_parse_conflict_sides(line, bsync_error("not a merge conflict")) {
+        .Ok(s) => s,
+        .Err(_) => return assert false,
+    }
+    assert sides.task == "bk-9"
+    assert sides.local == "aaa"
+    assert sides.remote == "bbb"
+    assert sides.base is .Some("ccc")
+
+    // A legacy record with no base still parses — the base is not a key.
+    let legacy = "task=bk-9 local=aaa remote=bbb"
+    let legacy_sides = match bsync_parse_conflict_sides(legacy, bsync_error("not a merge conflict")) {
+        .Ok(s) => s,
+        .Err(_) => return assert false,
+    }
+    assert legacy_sides.base.is_none()
+
+    // Free-form detail is not a merge conflict and cannot be auto-resolved.
+    assert bsync_parse_conflict_sides("hand-merge needed", bsync_error("nope")).is_err()
+    assert bsync_parse_conflict_sides("task=bk-9 local=", bsync_error("nope")).is_err()
+}
+
+test "bsync resolution picks a side and refuses the wrong task" {
+    let sides = BsyncConflictSides {
+        task: "bk-9"
+        local: "aaa"
+        remote: "bbb"
+        base: .None,
+    }
+    assert bsync_chosen_hex(sides, BsyncSide.KeepLocal) == "aaa"
+    assert bsync_chosen_hex(sides, BsyncSide.KeepRemote) == "bbb"
+    assert bsync_resolution_target(sides, "bk-9").is_ok()
+    assert bsync_resolution_target(sides, "bk-8").is_err()
+    assert bsync_parse_side("local").is_ok()
+    assert bsync_parse_side("remote").is_ok()
+    assert bsync_parse_side("mine").is_err()
+}
+
+test "bsync find_conflict locates a record or names the miss" {
+    let records = Vec.with_capacity<BsyncConflictRecord>(2)
+    records.push(BsyncConflictRecord { id: "c-1", timestamp: 10, author: "moe", detail: "task=bk-1 local=a remote=b" })
+    records.push(BsyncConflictRecord { id: "c-2", timestamp: 20, author: "moe", detail: "task=bk-2 local=b remote=c" })
+    match bsync_find_conflict(records, "c-2") {
+        .Ok(found) => assert found.timestamp == 20,
+        .Err(_) => assert false,
+    }
+    match bsync_find_conflict(records, "c-9") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "unknown conflict: c-9",
+    }
+}
+
+test "bsync jsonl keeps one record per line with a trailing newline" {
+    assert bsync_jsonl_body([]) == ""
+    assert bsync_jsonl_body(["{\"a\":1}"]) == "{\"a\":1}\n"
+    assert bsync_jsonl_body(["{\"a\":1}", "{\"b\":2}"]) == "{\"a\":1}\n{\"b\":2}\n"
+    // Round-trip: line splitting drops blanks and the trailing newline.
+    let body = bsync_jsonl_body(["{\"a\":1}", "{\"b\":2}"])
+    let lines = bsync_jsonl_lines(body)
+    assert lines.len() == 2
+    assert lines[0] == "{\"a\":1}"
+    assert bsync_jsonl_lines("\n\n  \n").len() == 0
+    assert bsync_jsonl_lines("{\"a\":1}\r\n{\"b\":2}\r\n").len() == 2
+}
+
+test "bsync rejects a non-canonical content hash" {
+    let good = bloodunison.hash_to_hex(bloodunison.hash_str("x"))
+    assert bsync_is_hash_hex(good)
+    assert !bsync_is_hash_hex("")
+    assert !bsync_is_hash_hex("abc")
+    assert !bsync_is_hash_hex(good[0..63])
+    // Uppercase is not the canonical rendering.
+    assert !bsync_is_hash_hex("AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899")
+}
+
+test "bsync jsonl flush and load survive a real file" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/bsync-jsonl"
+        let path = std.path.join(root, "tasks.jsonl")
+        bsync_ensure_dir(root)?
+        bsync_flush_lines(["{\"a\":1}", "{\"b\":2}"], path)?
+        let loaded = bsync_load_lines(path)?
+        assert loaded.len() == 2
+        assert loaded[0] == "{\"a\":1}"
+        // A missing file is a fresh empty set, not an error.
+        let absent = bsync_load_lines(std.path.join(root, "absent.jsonl"))?
+        assert absent.len() == 0
+    }
+}
+
+test "bsync trust args grammar states its usage once" {
+    match bsync_expiry_args([]) {
+        .Ok(a) => assert a.expires_at == bsync_no_expiry,
+        .Err(_) => assert false,
+    }
+    match bsync_expiry_args(["--expires-at", "1234"]) {
+        .Ok(a) => assert a.expires_at == 1234,
+        .Err(_) => assert false,
+    }
+    match bsync_expiry_args(["--expires-at", "soon"]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "expires-at must be an integer nanosecond timestamp",
+    }
+    match bsync_expiry_args(["--bogus", "1"]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == bsync_trust_usage,
+    }
+    // Rotation flags are order-independent and accumulate.
+    match bsync_rotation_args(["--overlap", "5", "--expires-at", "900"]) {
+        .Ok(a) => {
+            assert a.overlap == 5
+            assert a.expires_at == 900
+        }
+        .Err(_) => assert false,
+    }
+    match bsync_rotation_args(["--overlap", "x"]) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message == "overlap must be an integer",
+    }
+}

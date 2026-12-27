@@ -1,0 +1,1166 @@
+namespace bloodbankai
+
+// Canonical, deterministic byte encoding of a Task for content-addressing,
+// with the content-addressing bridge, ergonomic builder, release metadata and
+// time constants. Ported from bankai's canonical.gleam, ast_bridge.gleam,
+// builder.gleam, version.gleam and time.gleam.
+//
+// Determinism contract: identical Task field values MUST produce identical
+// bytes, in every process, on every run. Therefore:
+//   - fixed field order
+//   - every variable-length value is length-prefixed (32-bit big-endian count)
+//   - enums map to a fixed byte, Option to a tag byte
+//   - ints encode as length-prefixed decimal strings (bankai parity)
+//   - the relationship + labels lists are SORTED before encoding
+//   - a leading VERSION byte lets us invalidate every hash if the encoding
+//     ever changes (bankai ADR-0002, canonical-serialization versioning)
+//
+// content_hash is deliberately NOT encoded — it is derived from these bytes.
+// `claim_lease_expires_at` is deliberately NOT encoded: bankai's v5 canonical
+// encoding predates leases, and byte-parity with bankai is the whole point.
+
+/// Bump if the encoding changes; it invalidates every prior content hash.
+/// v2 (G3): added the `labels` list.
+/// v4 (workflow controls): added `defer_until` and `closure_reason`.
+/// v5 (parity Task 5): added explicit gate due/satisfaction state.
+pub const can_canonical_version: u8 = 5
+
+/// Sort key for one relationship edge: (relation_code, target_id).
+@derive(Eq)
+pub struct can_RelKey {
+    pub code: u8
+    pub target: str
+}
+
+// --- deterministic ordering helpers ---
+
+/// Byte-wise lexicographic string order (locale-independent, byte-exact).
+priv fn can_str_cmp(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+        i += 1
+    }
+    if a.len() < b.len() {
+        .Less
+    } else {
+        if a.len() > b.len() { .Greater } else { .Equal }
+    }
+}
+
+priv fn can_relkey_cmp(a: can_RelKey, b: can_RelKey) -> Ordering {
+    if a.code < b.code {
+        .Less
+    } else {
+        if a.code > b.code { .Greater } else { can_str_cmp(a.target, b.target) }
+    }
+}
+
+// --- segment builders ---
+
+priv fn can_push_str(mut b: std.bytes.Bytes, s: str) -> () {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+/// Ints encode as length-prefixed canonical decimal text (bankai parity).
+priv fn can_push_int(mut b: std.bytes.Bytes, n: i64) -> () {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    can_push_str(mut b, s)
+}
+
+priv fn can_push_opt_str(mut b: std.bytes.Bytes, opt: Option<str>) -> () {
+    if opt is .Some(s) {
+        b.push_byte(1)
+        can_push_str(mut b, s)
+    } else {
+        b.push_byte(0)
+    }
+}
+
+priv fn can_push_opt_i64(mut b: std.bytes.Bytes, opt: Option<i64>) -> () {
+    if opt is .Some(v) {
+        b.push_byte(1)
+        can_push_int(mut b, v)
+    } else {
+        b.push_byte(0)
+    }
+}
+
+priv fn can_put_relationships(
+    mut b: std.bytes.Bytes,
+    rels: Vec<Relationship>
+) -> () {
+    // Sort for determinism by (relation_code, target_id).
+    let keys = Vec.new<can_RelKey>()
+    let i: u64 = 0
+    while i < rels.len() {
+        if rels.get_cloned(i) is .Some(rv) {
+            keys.push(can_RelKey {
+                code: can_relation_code(rv.relation),
+                target: rv.target_id
+            })
+        }
+        i += 1
+    }
+    keys.sort_by { x, y => can_relkey_cmp(x, y) }
+    can_push_int(mut b, keys.len().to_i64())
+    let k: u64 = 0
+    while k < keys.len() {
+        if keys.get_view(k) is .Some(kv) {
+            b.push_byte(kv.code)
+            can_push_str(mut b, kv.target)
+        }
+        k += 1
+    }
+}
+
+priv fn can_put_labels(mut b: std.bytes.Bytes, labels: Vec<str>) -> () {
+    // Sort for determinism (labels are an unordered set semantically).
+    let sorted = Vec.new<str>()
+    let i: u64 = 0
+    while i < labels.len() {
+        if labels.get_cloned(i) is .Some(lv) {
+            sorted.push(lv)
+        }
+        i += 1
+    }
+    sorted.sort_by { x, y => can_str_cmp(x, y) }
+    can_push_int(mut b, sorted.len().to_i64())
+    let k: u64 = 0
+    while k < sorted.len() {
+        if sorted.get_view(k) is .Some(lv) {
+            can_push_str(mut b, lv)
+        }
+        k += 1
+    }
+}
+
+// --- enum -> stable byte code ---
+
+priv fn can_status_code(s: TaskStatus) -> u8 {
+    match s {
+        TaskStatus.Open => 1
+        TaskStatus.InProgress => 2
+        TaskStatus.Blocked => 3
+        TaskStatus.Completed => 4
+        TaskStatus.Closed => 5
+    }
+}
+
+priv fn can_relation_code(r: RelationType) -> u8 {
+    match r {
+        RelationType.Blocks => 1
+        RelationType.RelatesTo => 2
+        RelationType.Duplicates => 3
+        RelationType.Supersedes => 4
+        RelationType.RepliesTo => 5
+        RelationType.ParentChild => 6
+        RelationType.WaitsFor => 7
+        RelationType.DiscoveredFrom => 8
+        RelationType.Tracks => 9
+        RelationType.CausedBy => 10
+        RelationType.Validates => 11
+        RelationType.ConditionalBlocks => 12
+    }
+}
+
+priv fn can_bool_code(value: bool) -> u8 {
+    if value { 1 } else { 0 }
+}
+
+priv fn can_kind_code(k: TaskKind) -> u8 {
+    match k {
+        TaskKind.DefaultTask => 1
+        TaskKind.Bug => 2
+        TaskKind.Feature => 3
+        TaskKind.Epic => 4
+        TaskKind.Decision => 5
+        TaskKind.Chore => 6
+        TaskKind.Gate => 7
+        TaskKind.Wisp => 8
+    }
+}
+
+// --- the canonical encoding ---
+
+/// Canonical bytes of a Task: the input to its content hash.
+pub fn can_bytes(task: Task) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(can_canonical_version)
+    can_push_str(mut b, task.id)
+    can_push_str(mut b, task.title)
+    can_push_str(mut b, task.description)
+    b.push_byte(can_status_code(task.status))
+    can_push_opt_str(mut b, task.assignee)
+    can_push_int(mut b, task.priority)
+    can_push_int(mut b, task.created_at)
+    can_push_int(mut b, task.updated_at)
+    can_put_relationships(mut b, task.relationships)
+    can_put_labels(mut b, task.labels)
+    b.push_byte(can_kind_code(task.kind))
+    can_push_opt_str(mut b, task.parent_id)
+    can_push_opt_i64(mut b, task.defer_until)
+    can_push_opt_str(mut b, task.closure_reason)
+    can_push_opt_i64(mut b, task.gate_due)
+    b.push_byte(can_bool_code(task.gate_satisfied))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// --- content-addressing bridge (bankai ast_bridge.gleam) ---
+
+/// Copy a Task with a replacement content_hash (the only derived field).
+priv fn can_task_with_hash(task: Task, h: bloodunison.Hash) -> Task {
+    Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task.status.clone()
+        assignee: task.assignee.clone()
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: task.updated_at
+        relationships: task.relationships.clone()
+        labels: task.labels.clone()
+        content_hash: h
+        parent_id: task.parent_id.clone()
+        kind: task.kind.clone()
+        defer_until: task.defer_until
+        closure_reason: task.closure_reason.clone()
+        gate_due: task.gate_due
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: task.claim_lease_expires_at
+    }
+}
+
+/// Content-address a Task: SHA-256 over its canonical byte encoding.
+pub fn can_task_hash(task: Task) -> bloodunison.Hash {
+    bloodunison.hash_bytes(can_bytes(task))
+}
+
+/// Set a Task's content_hash to the hash of its current content fields.
+/// Idempotent: can_rehash(can_rehash(t)) has the same content_hash.
+pub fn can_rehash(task: Task) -> Task {
+    let h = can_task_hash(task)
+    can_task_with_hash(task, h)
+}
+
+/// Empty/placeholder hash — used to seed a draft Task before rehash.
+pub fn can_empty_hash() -> bloodunison.Hash {
+    bloodunison.hash_bytes(Vec.new<u8>())
+}
+
+/// Tamper detection: any field edit without rehash makes this false.
+pub fn can_content_hash_valid(task: Task) -> bool {
+    bloodunison.hash_equal(can_task_hash(task), task.content_hash)
+}
+
+/// Verify a Task at an authority boundary: a task's claimed identity must be
+/// the hash of its canonical content.
+pub fn can_validate(move task: Task) -> Result<Task, str> {
+    if can_content_hash_valid(task) {
+        .Ok(task)
+    } else {
+        .Err("task content_hash does not match canonical task content for id ${task.id}")
+    }
+}
+
+/// Short human-readable id, beads style: "bk-" + first 4 hex chars.
+pub fn can_task_short_id(task: Task) -> str {
+    let hex = bloodunison.hash_to_hex(can_task_hash(task))
+    let prefix = hex[0..4].clone()
+    "bk-$prefix"
+}
+
+// --- ergonomic Task construction (bankai builder.gleam) ---
+
+pub fn bld_build(
+    move id: str,
+    move title: str,
+    move description: str,
+    move status: TaskStatus,
+    move assignee: Option<str>,
+    priority: i64,
+    created_at: i64,
+    updated_at: i64,
+    move relationships: Vec<Relationship>
+) -> Task {
+    bld_build_full(
+        move id,
+        move title,
+        move description,
+        move status,
+        move assignee,
+        priority,
+        created_at,
+        updated_at,
+        move relationships,
+        [],
+        .None,
+        TaskKind.DefaultTask
+    )
+}
+
+/// Build a Task with every content field, hashed so content_hash is correct.
+pub fn bld_build_full(
+    move id: str,
+    move title: str,
+    move description: str,
+    move status: TaskStatus,
+    move assignee: Option<str>,
+    priority: i64,
+    created_at: i64,
+    updated_at: i64,
+    move relationships: Vec<Relationship>,
+    move labels: Vec<str>,
+    move parent_id: Option<str>,
+    move kind: TaskKind
+) -> Task {
+    let draft = Task {
+        id: id
+        title: title
+        description: description
+        status: status
+        assignee: assignee
+        priority: priority
+        created_at: created_at
+        updated_at: updated_at
+        relationships: relationships
+        labels: labels
+        content_hash: can_empty_hash()
+        parent_id: parent_id
+        kind: kind
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    }
+    can_rehash(draft)
+}
+
+/// Short readable id from a content hash: "bk-" + first 4 hex (bankai G12).
+pub fn bld_short_id_from_hash(h: bloodunison.Hash) -> str {
+    let hex = bloodunison.hash_to_hex(h)
+    let prefix = hex[0..4].clone()
+    "bk-$prefix"
+}
+
+/// Build a Task whose id is DERIVED from its own placeholder content hash,
+/// not from the clock. No circularity: the id references the placeholder-hash,
+/// never the final hash.
+pub fn bld_build_with_derived_id(
+    move title: str,
+    move description: str,
+    move status: TaskStatus,
+    move assignee: Option<str>,
+    priority: i64,
+    created_at: i64,
+    updated_at: i64,
+    move relationships: Vec<Relationship>,
+    move labels: Vec<str>,
+    move parent_id: Option<str>,
+    move kind: TaskKind
+) -> Task {
+    let draft = Task {
+        id: "__pending__"
+        title: title.clone()
+        description: description.clone()
+        status: status.clone()
+        assignee: assignee.clone()
+        priority: priority
+        created_at: created_at
+        updated_at: updated_at
+        relationships: relationships.clone()
+        labels: labels.clone()
+        content_hash: can_empty_hash()
+        parent_id: parent_id.clone()
+        kind: kind.clone()
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    }
+    let hashed = can_rehash(draft)
+    let id = bld_short_id_from_hash(hashed.content_hash)
+    let final = Task {
+        id: id
+        title: title
+        description: description
+        status: status
+        assignee: assignee
+        priority: priority
+        created_at: created_at
+        updated_at: updated_at
+        relationships: relationships
+        labels: labels
+        content_hash: can_empty_hash()
+        parent_id: parent_id
+        kind: kind
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    }
+    can_rehash(final)
+}
+
+// --- release metadata (bankai version.gleam) ---
+
+/// Single source of user-visible Bankai release metadata; keep runtime
+/// protocols (CLI and MCP) aligned with package.blood.
+pub const ver_current: str = "0.5.0"
+
+// --- time (bankai time.gleam) ---
+
+/// Bankai persists nanoseconds because task ids need native-resolution
+/// uniqueness. Calendar durations must use `time_day_ns`, never a bare 86_400.
+pub const time_second_ns: i64 = 1_000_000_000
+
+pub const time_day_ns: i64 = 86_400_000_000_000
+
+/// Wall-clock nanoseconds since the Unix epoch (replaces erlang:system_time).
+pub fn time_now() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+// --- Task <-> JSON serialization (bankai serde.gleam) ---
+
+/// Parse a status name back into a TaskStatus. Unknown names are refused.
+pub fn serde_status_from_str(s: str) -> Option<TaskStatus> {
+    match s {
+        "open" => .Some(TaskStatus.Open)
+        "in_progress" => .Some(TaskStatus.InProgress)
+        "blocked" => .Some(TaskStatus.Blocked)
+        "completed" => .Some(TaskStatus.Completed)
+        "closed" => .Some(TaskStatus.Closed)
+        _ => .None
+    }
+}
+
+/// Kind names degrade to `DefaultTask` for legacy records (bankai parity).
+pub fn serde_kind_from_str(s: str) -> TaskKind {
+    match s {
+        "bug" => TaskKind.Bug
+        "feature" => TaskKind.Feature
+        "epic" => TaskKind.Epic
+        "decision" => TaskKind.Decision
+        "chore" => TaskKind.Chore
+        "gate" => TaskKind.Gate
+        "wisp" => TaskKind.Wisp
+        _ => TaskKind.DefaultTask
+    }
+}
+
+/// Accept both snake_case and hyphenated relation names (bankai parity).
+pub fn serde_relation_from_str(s: str) -> Option<RelationType> {
+    match s {
+        "blocks" => .Some(RelationType.Blocks)
+        "relates_to" => .Some(RelationType.RelatesTo)
+        "relates-to" => .Some(RelationType.RelatesTo)
+        "duplicates" => .Some(RelationType.Duplicates)
+        "supersedes" => .Some(RelationType.Supersedes)
+        "replies_to" => .Some(RelationType.RepliesTo)
+        "replies-to" => .Some(RelationType.RepliesTo)
+        "parent_child" => .Some(RelationType.ParentChild)
+        "parent-child" => .Some(RelationType.ParentChild)
+        "waits_for" => .Some(RelationType.WaitsFor)
+        "waits-for" => .Some(RelationType.WaitsFor)
+        "discovered_from" => .Some(RelationType.DiscoveredFrom)
+        "discovered-from" => .Some(RelationType.DiscoveredFrom)
+        "tracks" => .Some(RelationType.Tracks)
+        "caused_by" => .Some(RelationType.CausedBy)
+        "caused-by" => .Some(RelationType.CausedBy)
+        "validates" => .Some(RelationType.Validates)
+        "conditional_blocks" => .Some(RelationType.ConditionalBlocks)
+        "conditional-blocks" => .Some(RelationType.ConditionalBlocks)
+        _ => .None
+    }
+}
+
+priv fn serde_write_opt_str(
+    mut w: std.json.Writer,
+    name: str,
+    opt: Option<str>
+) -> () {
+    if opt is .Some(s) {
+        w.field_str(name, s)
+    } else {
+        w.field_null(name)
+    }
+}
+
+priv fn serde_write_opt_i64(
+    mut w: std.json.Writer,
+    name: str,
+    opt: Option<i64>
+) -> () {
+    if opt is .Some(v) {
+        w.field_i64(name, v)
+    } else {
+        w.field_null(name)
+    }
+}
+
+/// Task -> compact JSON text. `content_hash` rides as its 64-char hex.
+pub fn serde_task_to_json_string(task: Task) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", task.id)
+    w.field_str("title", task.title)
+    w.field_str("description", task.description)
+    w.field_str("status", task_status_name(task.status))
+    serde_write_opt_str(mut w, "assignee", task.assignee)
+    w.field_i64("priority", task.priority)
+    w.field_i64("created_at", task.created_at)
+    w.field_i64("updated_at", task.updated_at)
+    w.key("relationships")
+    w.begin_array()
+    let i: u64 = 0
+    while i < task.relationships.len() {
+        if task.relationships.get_view(i) is .Some(r) {
+            w.begin_object()
+            w.field_str("target_id", r.target_id)
+            w.field_str("relation", relation_type_name(r.relation))
+            w.end_object()
+        }
+        i += 1
+    }
+    w.end_array()
+    w.key("labels")
+    w.begin_array()
+    let k: u64 = 0
+    while k < task.labels.len() {
+        if task.labels.get_view(k) is .Some(l) {
+            w.str(l)
+        }
+        k += 1
+    }
+    w.end_array()
+    w.field_str("content_hash", bloodunison.hash_to_hex(task.content_hash))
+    w.field_str("kind", task_kind_name(task.kind))
+    serde_write_opt_str(mut w, "parent_id", task.parent_id)
+    serde_write_opt_i64(mut w, "defer_until", task.defer_until)
+    serde_write_opt_str(mut w, "closure_reason", task.closure_reason)
+    serde_write_opt_i64(mut w, "gate_due", task.gate_due)
+    w.field_bool("gate_satisfied", task.gate_satisfied)
+    serde_write_opt_i64(
+        mut w,
+        "claim_lease_expires_at",
+        task.claim_lease_expires_at
+    )
+    w.end_object()
+    w.finish()
+}
+
+priv fn serde_req_str(root: std.json.Value, key: str) -> Result<str, str> {
+    match root.get_view(key) {
+        .None => .Err("task decode failed: missing $key")
+        .Some(f) => match f.as_str() {
+            .Some(s) => .Ok(s)
+            .None => .Err("task decode failed: $key must be a string")
+        }
+    }
+}
+
+priv fn serde_req_i64(root: std.json.Value, key: str) -> Result<i64, str> {
+    match root.get_view(key) {
+        .None => .Err("task decode failed: missing $key")
+        .Some(f) => match f.as_i64() {
+            .Some(n) => .Ok(n)
+            .None => .Err("task decode failed: $key must be an integer")
+        }
+    }
+}
+
+priv fn serde_opt_str(root: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match root.get_view(key) {
+        .None => .Ok(.None)
+        .Some(f) => {
+            if f.is_null() {
+                .Ok(.None)
+            } else {
+                match f.as_str() {
+                    .Some(s) => .Ok(.Some(s))
+                    .None => .Err("task decode failed: $key must be a string or null")
+                }
+            }
+        }
+    }
+}
+
+priv fn serde_opt_i64(root: std.json.Value, key: str) -> Result<Option<i64>, str> {
+    match root.get_view(key) {
+        .None => .Ok(.None)
+        .Some(f) => {
+            if f.is_null() {
+                .Ok(.None)
+            } else {
+                match f.as_i64() {
+                    .Some(n) => .Ok(.Some(n))
+                    .None => .Err("task decode failed: $key must be an integer or null")
+                }
+            }
+        }
+    }
+}
+
+/// Parse a 64-digit hex hash. Anything else is refused.
+pub fn serde_hash_from_hex(hex: str) -> Result<bloodunison.Hash, str> {
+    if hex.len() != 64 {
+        return .Err("task decode failed: content_hash must be 64 hex digits")
+    }
+    let ref = bloodunison.parse_ref_hex(hex) catch {
+        bloodunison.RefParseError { .. } => {
+            return .Err("task decode failed: content_hash is not hexadecimal")
+        }
+    }
+    .Ok(bloodunison.ref_hash(ref))
+}
+
+/// JSON text -> Task, then verified against its own canonical content hash.
+/// Legacy records (no `kind` / `parent_id`) decode to DefaultTask / None.
+pub fn serde_task_from_json_string(text: str) -> Result<Task, str> {
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("task decode failed")
+    }
+    let id = match serde_req_str(root, "id") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let title = match serde_req_str(root, "title") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let description = match serde_req_str(root, "description") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let status_str = match serde_req_str(root, "status") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let status = match serde_status_from_str(status_str) {
+        .Some(s) => s
+        .None => return .Err("task decode failed: invalid status $status_str")
+    }
+    let assignee = match serde_opt_str(root, "assignee") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let priority = match serde_req_i64(root, "priority") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let created_at = match serde_req_i64(root, "created_at") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let updated_at = match serde_req_i64(root, "updated_at") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let relationships = match serde_read_relationships(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let labels = match serde_read_labels(root) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let hash_hex = match serde_req_str(root, "content_hash") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let content_hash = match serde_hash_from_hex(hash_hex) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let kind = match serde_opt_str(root, "kind") {
+        .Ok(.Some(k)) => serde_kind_from_str(k)
+        .Ok(.None) => TaskKind.DefaultTask
+        .Err(e) => return .Err(e)
+    }
+    let parent_id = match serde_opt_str(root, "parent_id") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let defer_until = match serde_opt_i64(root, "defer_until") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let closure_reason = match serde_opt_str(root, "closure_reason") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let gate_due = match serde_opt_i64(root, "gate_due") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let gate_satisfied = match root.get_view("gate_satisfied") {
+        .None => false
+        .Some(f) => match f.as_bool() {
+            .Some(b) => b
+            .None => return .Err("task decode failed: gate_satisfied must be a bool")
+        }
+    }
+    let claim_lease_expires_at = match serde_opt_i64(root, "claim_lease_expires_at") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let task = Task {
+        id: id
+        title: title
+        description: description
+        status: status
+        assignee: assignee
+        priority: priority
+        created_at: created_at
+        updated_at: updated_at
+        relationships: relationships
+        labels: labels
+        content_hash: content_hash
+        parent_id: parent_id
+        kind: kind
+        defer_until: defer_until
+        closure_reason: closure_reason
+        gate_due: gate_due
+        gate_satisfied: gate_satisfied
+        claim_lease_expires_at: claim_lease_expires_at
+    }
+    can_validate(task)
+}
+
+priv fn serde_read_relationships(root: std.json.Value) -> Result<Vec<Relationship>, str> {
+    let out = Vec.new<Relationship>()
+    match root.get_view("relationships") {
+        .None => .Ok(out)
+        .Some(rv) => {
+            if !rv.is_array() {
+                return .Err("task decode failed: relationships must be an array")
+            }
+            let n = rv.len()
+            let i: u64 = 0
+            while i < n {
+                if rv.at_view(i) is .Some(item) {
+                    let target_id = match serde_req_str(item, "target_id") {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let rel_str = match serde_req_str(item, "relation") {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let relation = match serde_relation_from_str(rel_str) {
+                        .Some(r) => r
+                        .None => {
+                            return .Err("task decode failed: invalid relation $rel_str")
+                        }
+                    }
+                    out.push(Relationship { target_id: target_id, relation: relation })
+                }
+                i += 1
+            }
+            .Ok(out)
+        }
+    }
+}
+
+priv fn serde_read_labels(root: std.json.Value) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    match root.get_view("labels") {
+        .None => .Ok(out)
+        .Some(lv) => {
+            if !lv.is_array() {
+                return .Err("task decode failed: labels must be an array")
+            }
+            let n = lv.len()
+            let i: u64 = 0
+            while i < n {
+                if lv.at_view(i) is .Some(item) {
+                    match item.as_str() {
+                        .Some(s) => out.push(s)
+                        .None => {
+                            return .Err("task decode failed: labels must be strings")
+                        }
+                    }
+                }
+                i += 1
+            }
+            .Ok(out)
+        }
+    }
+}
+
+// --- tests ---
+
+test "canonical bytes are deterministic for equal tasks" {
+    let t = bld_build(
+        "bk-0001",
+        "Determinism",
+        "Same fields => same bytes",
+        TaskStatus.Open,
+        .None,
+        2,
+        100,
+        100,
+        []
+    )
+    let a = can_bytes(t)
+    let b = can_bytes(t)
+    assert a.len() > 0
+    assert a.len() == b.len()
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1
+    }
+}
+
+test "canonical bytes ignore list order for relationships and labels" {
+    let r1 = Relationship { target_id: "bk-0002", relation: RelationType.Blocks }
+    let r2 = Relationship { target_id: "bk-0003", relation: RelationType.Tracks }
+    let a = bld_build_full(
+        "bk-0009",
+        "Order",
+        "sorted before encoding",
+        TaskStatus.InProgress,
+        .Some("moe"),
+        1,
+        10,
+        20,
+        [r1.clone(), r2.clone()],
+        ["zeta", "alpha"],
+        .None,
+        TaskKind.Feature
+    )
+    let b = bld_build_full(
+        "bk-0009",
+        "Order",
+        "sorted before encoding",
+        TaskStatus.InProgress,
+        .Some("moe"),
+        1,
+        10,
+        20,
+        [r2, r1],
+        ["alpha", "zeta"],
+        .None,
+        TaskKind.Feature
+    )
+    assert bloodunison.hash_equal(can_task_hash(a), can_task_hash(b))
+}
+
+test "canonical bytes change when any encoded field changes" {
+    let t = bld_build(
+        "bk-0010",
+        "Tamper",
+        "One field edit changes the hash",
+        TaskStatus.Open,
+        .None,
+        2,
+        100,
+        100,
+        []
+    )
+    let edited = Task {
+        id: t.id.clone()
+        title: "Tamper!"
+        description: t.description.clone()
+        status: t.status.clone()
+        assignee: t.assignee.clone()
+        priority: t.priority
+        created_at: t.created_at
+        updated_at: t.updated_at
+        relationships: t.relationships.clone()
+        labels: t.labels.clone()
+        content_hash: t.content_hash
+        parent_id: t.parent_id.clone()
+        kind: t.kind.clone()
+        defer_until: t.defer_until
+        closure_reason: t.closure_reason.clone()
+        gate_due: t.gate_due
+        gate_satisfied: t.gate_satisfied
+        claim_lease_expires_at: t.claim_lease_expires_at
+    }
+    assert can_content_hash_valid(t)
+    assert !can_content_hash_valid(edited)
+    assert can_validate(t).is_ok()
+    assert can_validate(edited).is_err()
+}
+
+test "rehash is idempotent and sets a 64-hex content hash" {
+    let t = bld_build(
+        "bk-0011",
+        "Rehash",
+        "idempotent",
+        TaskStatus.Blocked,
+        .Some("moe"),
+        3,
+        7,
+        9,
+        []
+    )
+    assert can_content_hash_valid(t)
+    let once = can_rehash(t)
+    let twice = can_rehash(once)
+    assert bloodunison.hash_equal(once.content_hash, t.content_hash)
+    assert bloodunison.hash_equal(twice.content_hash, once.content_hash)
+    assert bloodunison.hash_to_hex(t.content_hash).len() == 64
+}
+
+test "empty hash is the SHA-256 of the empty byte string" {
+    assert bloodunison.hash_to_hex(can_empty_hash()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "short ids are bk- plus four hex digits and agree across helpers" {
+    let t = bld_build(
+        "bk-0012",
+        "Short id",
+        "bk-prefix",
+        TaskStatus.Open,
+        .None,
+        1,
+        1,
+        1,
+        []
+    )
+    let sid = can_task_short_id(t)
+    assert sid.len() == 7
+    assert sid.starts_with("bk-")
+    assert sid == bld_short_id_from_hash(t.content_hash)
+}
+
+test "derived id is taken from the placeholder draft and is self-consistent" {
+    let t = bld_build_with_derived_id(
+        "Derived",
+        "id from placeholder hash",
+        TaskStatus.Open,
+        .None,
+        2,
+        42,
+        42,
+        [],
+        ["core"],
+        .None,
+        TaskKind.Bug
+    )
+    assert t.id.starts_with("bk-")
+    assert t.id.len() == 7
+    assert can_content_hash_valid(t)
+    assert t.kind == TaskKind.Bug
+}
+
+test "build_full carries labels, parent and kind into the hash" {
+    let a = bld_build_full(
+        "bk-0013",
+        "Full",
+        "with labels",
+        TaskStatus.Open,
+        .None,
+        2,
+        1,
+        1,
+        [],
+        ["a"],
+        .Some("bk-parent"),
+        TaskKind.Epic
+    )
+    let b = bld_build_full(
+        "bk-0013",
+        "Full",
+        "with labels",
+        TaskStatus.Open,
+        .None,
+        2,
+        1,
+        1,
+        [],
+        ["b"],
+        .Some("bk-parent"),
+        TaskKind.Epic
+    )
+    assert can_content_hash_valid(a)
+    assert !bloodunison.hash_equal(a.content_hash, b.content_hash)
+}
+
+test "release and time constants match bankai" {
+    assert ver_current == "0.5.0"
+    assert time_second_ns == 1_000_000_000
+    assert time_day_ns == 86_400_000_000_000
+    assert time_day_ns / time_second_ns == 86_400
+}
+
+test "task json round trips with every field populated" {
+    let relations = Vec.new<Relationship>()
+    relations.push(Relationship { target_id: "bk-0002", relation: RelationType.Blocks })
+    relations.push(Relationship { target_id: "bk-0003", relation: RelationType.Validates })
+    let base = bld_build_full(
+        "bk-0020",
+        "Round trip",
+        "json in, json out",
+        TaskStatus.InProgress,
+        .Some("moe"),
+        2,
+        1000,
+        2000,
+        relations,
+        ["core", "port"],
+        .Some("bk-0001"),
+        TaskKind.Feature
+    )
+    let t = Task {
+        id: base.id.clone()
+        title: base.title.clone()
+        description: base.description.clone()
+        status: base.status.clone()
+        assignee: base.assignee.clone()
+        priority: base.priority
+        created_at: base.created_at
+        updated_at: base.updated_at
+        relationships: base.relationships.clone()
+        labels: base.labels.clone()
+        content_hash: base.content_hash
+        parent_id: base.parent_id.clone()
+        kind: base.kind.clone()
+        defer_until: .Some(3000)
+        closure_reason: .Some("done")
+        gate_due: .Some(4000)
+        gate_satisfied: true
+        claim_lease_expires_at: .Some(5000)
+    }
+    let hashed = can_rehash(t)
+    let text = serde_task_to_json_string(hashed)
+    match serde_task_from_json_string(text) {
+        .Ok(back) => {
+            assert back.id == hashed.id
+            assert back.title == "Round trip"
+            assert back.description == "json in, json out"
+            assert back.status == TaskStatus.InProgress
+            assert back.assignee == .Some("moe")
+            assert back.priority == 2
+            assert back.created_at == 1000
+            assert back.updated_at == 2000
+            assert back.relationships.len() == 2
+            assert back.labels.len() == 2
+            assert bloodunison.hash_equal(back.content_hash, hashed.content_hash)
+            assert back.parent_id == .Some("bk-0001")
+            assert back.kind == TaskKind.Feature
+            assert back.defer_until == .Some(3000)
+            assert back.closure_reason == .Some("done")
+            assert back.gate_due == .Some(4000)
+            assert back.gate_satisfied
+            assert back.claim_lease_expires_at == .Some(5000)
+        }
+        .Err(e) => assert e == ""
+    }
+}
+
+test "legacy records without kind or parent_id decode to defaults" {
+    let t = bld_build(
+        "bk-0021",
+        "Legacy",
+        "v2 canonical record",
+        TaskStatus.Open,
+        .None,
+        1,
+        5,
+        5,
+        []
+    )
+    let hex = bloodunison.hash_to_hex(t.content_hash)
+    let text = "{\"id\":\"bk-0021\",\"title\":\"Legacy\",\"description\":\"v2 canonical record\",\"status\":\"open\",\"assignee\":null,\"priority\":1,\"created_at\":5,\"updated_at\":5,\"relationships\":[],\"labels\":[],\"content_hash\":\"$hex\"}"
+    match serde_task_from_json_string(text) {
+        .Ok(back) => {
+            assert back.kind == TaskKind.DefaultTask
+            assert back.parent_id == .None
+            assert back.gate_satisfied == false
+            assert back.defer_until == .None
+            assert bloodunison.hash_equal(back.content_hash, t.content_hash)
+        }
+        .Err(e) => assert e == ""
+    }
+}
+
+test "json decode refuses tampered hashes, bad statuses and short hex" {
+    let t = bld_build(
+        "bk-0022",
+        "Refuse",
+        "tampered payload",
+        TaskStatus.Open,
+        .None,
+        1,
+        5,
+        5,
+        []
+    )
+    let good = serde_task_to_json_string(t)
+    let tampered = good.replace("\"title\":\"Refuse\"", "\"title\":\"Hacked\"")
+    assert serde_task_from_json_string(tampered).is_err()
+    let bad_status = good.replace("\"status\":\"open\"", "\"status\":\"nope\"")
+    assert serde_task_from_json_string(bad_status).is_err()
+    let short_hex = good.replace(
+        bloodunison.hash_to_hex(t.content_hash),
+        "deadbeef"
+    )
+    assert serde_task_from_json_string(short_hex).is_err()
+    assert serde_task_from_json_string("not json").is_err()
+}
+
+test "enum string mappings round trip, including hyphenated relations" {
+    assert serde_status_from_str("in_progress") == .Some(TaskStatus.InProgress)
+    assert serde_status_from_str("nope") == .None
+    assert serde_kind_from_str("gate") == TaskKind.Gate
+    assert serde_kind_from_str("unknown") == TaskKind.DefaultTask
+    assert serde_relation_from_str("relates_to") == .Some(RelationType.RelatesTo)
+    assert serde_relation_from_str("relates-to") == .Some(RelationType.RelatesTo)
+    assert serde_relation_from_str("conditional-blocks")
+        == .Some(RelationType.ConditionalBlocks)
+    assert serde_relation_from_str("bogus") == .None
+}
+
+test "relation names in json accept hyphenated spellings" {
+    let t = bld_build(
+        "bk-0023",
+        "Hyphens",
+        "relation spelling",
+        TaskStatus.Open,
+        .None,
+        1,
+        5,
+        5,
+        [Relationship { target_id: "bk-0002", relation: RelationType.RelatesTo }]
+    )
+    let good = serde_task_to_json_string(t)
+    let hyphen = good.replace("\"relates_to\"", "\"relates-to\"")
+    match serde_task_from_json_string(hyphen) {
+        .Ok(back) => {
+            assert back.relationships.len() == 1
+            assert bloodunison.hash_equal(back.content_hash, t.content_hash)
+        }
+        .Err(e) => assert e == ""
+    }
+}
+
+test "hash hex parser round trips a computed hash and rejects junk" {
+    let h = bloodunison.hash_str("bloodbankai")
+    let hex = bloodunison.hash_to_hex(h)
+    match serde_hash_from_hex(hex) {
+        .Ok(back) => assert bloodunison.hash_equal(back, h)
+        .Err(e) => assert e == ""
+    }
+    assert serde_hash_from_hex("abc").is_err()
+    let junk = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    assert serde_hash_from_hex(junk).is_err()
+}

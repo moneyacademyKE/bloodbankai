@@ -1,0 +1,536 @@
+namespace bloodbankai
+
+// Beads-style human duration and date parsing for BloodBankAI.
+//
+// Three seams, one vocabulary:
+//   dur_parse_at        -> absolute epoch nanoseconds from a spec + a `now` clock
+//   dur_parse_ttl_secs  -> positive TTL seconds (`30s`, `15m`, `6h`, `7d`, `2w`, `300`)
+//   dur_format_relative -> human text for a signed nanosecond delta
+//
+// Everything here is pure: no clock, no environment, no I/O. `now_ns` is a
+// parameter, which is what makes "today"/"tomorrow" and every relative offset
+// testable without freezing a wall clock.
+//
+// Civil-date math is Howard Hinnant's days-from-civil algorithm: integer
+// arithmetic over the proleptic Gregorian calendar, UTC only — no date library,
+// no zone database, no DST.
+
+/// Nanoseconds in one second.
+pub const dur_ns_per_sec: i64 = 1_000_000_000
+
+/// Nanoseconds in one UTC day.
+pub const dur_ns_per_day: i64 = 86_400_000_000_000
+
+// Byte constants, named once so the parser never spells out 115.
+pub const dur_byte_dash: u8 = 45    // '-'
+pub const dur_byte_plus: u8 = 43    // '+'
+pub const dur_byte_space: u8 = 32   // ' '
+pub const dur_byte_t: u8 = 84       // 'T'
+pub const dur_byte_s: u8 = 115      // 's'
+pub const dur_byte_m: u8 = 109      // 'm'
+pub const dur_byte_h: u8 = 104      // 'h'
+pub const dur_byte_d: u8 = 100      // 'd'
+pub const dur_byte_w: u8 = 119      // 'w'
+
+/// Sentinel returned by `dur_test_ns` when a parse failed. Tests never assert a
+/// real value equal to it.
+pub const dur_test_bad: i64 = -987654321012345
+
+// ─── civil date math (UTC, proleptic Gregorian) ───────────────────────────
+
+/// True when `y` is a leap year in the proleptic Gregorian calendar.
+pub fn dur_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+/// Days in month `m` of year `y`; 0 when `m` is not 1..=12.
+pub fn dur_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if dur_is_leap(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else if m >= 1 && m <= 12 {
+        31
+    } else {
+        0
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Hinnant's days-from-civil).
+/// Negative before the epoch: 1969-12-31 -> -1.
+pub fn dur_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parse exactly `len` ASCII digits at `at` as a base-10 integer.
+pub fn dur_field(text: str, at: u64, len: u64) -> Option<i64> {
+    if len == 0 || at + len > text.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    let ok = true
+    let i: u64 = 0
+    while i < len && ok {
+        let c = text.byte(at + i)
+        if c < 48 || c > 57 {
+            ok = false
+        } else {
+            acc = acc * 10 + (c - 48).to_i64()
+        }
+        i += 1
+    }
+    if ok { .Some(acc) } else { .None }
+}
+
+/// The whole of `text` as a base-10 integer, or `.None` on any non-digit byte.
+pub fn dur_digits(text: str) -> Option<i64> {
+    if text.is_empty() {
+        return .None
+    }
+    dur_field(text, 0, text.len())
+}
+
+/// Seconds in one unit byte: s, m, h, d, w. `.None` for anything else.
+pub fn dur_unit_secs(c: u8) -> Option<i64> {
+    if c == dur_byte_s {
+        .Some(1)
+    } else if c == dur_byte_m {
+        .Some(60)
+    } else if c == dur_byte_h {
+        .Some(3600)
+    } else if c == dur_byte_d {
+        .Some(86400)
+    } else if c == dur_byte_w {
+        .Some(604800)
+    } else {
+        .None
+    }
+}
+
+/// Midnight UTC of the day containing `now_ns` (floor, not truncation, so
+/// pre-epoch instants land on the right day).
+pub fn dur_day_start(now_ns: i64) -> i64 {
+    let q = now_ns / dur_ns_per_day
+    let r = now_ns % dur_ns_per_day
+    if r < 0 { (q - 1) * dur_ns_per_day } else { q * dur_ns_per_day }
+}
+
+// ─── absolute date parsing ────────────────────────────────────────────────
+
+/// Shape check only: `YYYY-MM-DD...`. Says nothing about the values.
+pub fn dur_is_iso_shape(text: str) -> bool {
+    text.len() >= 10 && text.byte(4) == dur_byte_dash && text.byte(7) == dur_byte_dash
+}
+
+/// Epoch nanoseconds for `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS` in UTC.
+/// `.None` when any field is malformed or out of range (2023-02-29 included).
+pub fn dur_iso_epoch_ns(text: str) -> Option<i64> {
+    if !dur_is_iso_shape(text) {
+        return .None
+    }
+    let y = match dur_field(text, 0, 4) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let mo = match dur_field(text, 5, 2) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let d = match dur_field(text, 8, 2) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let hh: i64 = 0
+    let mi: i64 = 0
+    let ss: i64 = 0
+    if text.len() > 10 {
+        if text.len() != 19 {
+            return .None
+        }
+        let sep = text.byte(10)
+        if sep != dur_byte_space && sep != dur_byte_t {
+            return .None
+        }
+        hh = match dur_field(text, 11, 2) {
+            .Some(v) => v
+            .None => return .None
+        }
+        mi = match dur_field(text, 14, 2) {
+            .Some(v) => v
+            .None => return .None
+        }
+        ss = match dur_field(text, 17, 2) {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    if y < 1 || y > 9999 {
+        return .None
+    }
+    if mo < 1 || mo > 12 {
+        return .None
+    }
+    if d < 1 || d > dur_days_in_month(y, mo) {
+        return .None
+    }
+    if hh > 23 || mi > 59 || ss > 59 {
+        return .None
+    }
+    let days = dur_days_from_civil(y, mo, d)
+    let secs = days * 86400 + hh * 3600 + mi * 60 + ss
+    .Some(secs * dur_ns_per_sec)
+}
+
+// ─── relative offset parsing ──────────────────────────────────────────────
+
+/// `+30s` / `-15m` relative to `now_ns`. `.None` when `text` is not
+/// sign + digits + one unit byte.
+pub fn dur_parse_offset(text: str, now_ns: i64) -> Option<i64> {
+    if text.len() < 3 {
+        return .None
+    }
+    let sign = text.byte(0)
+    if sign != dur_byte_plus && sign != dur_byte_dash {
+        return .None
+    }
+    let mult = match dur_unit_secs(text.byte(text.len() - 1)) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let acc: i64 = 0
+    let ok = true
+    let i: u64 = 1
+    while i < text.len() - 1 && ok {
+        let c = text.byte(i)
+        if c < 48 || c > 57 {
+            ok = false
+        } else {
+            acc = acc * 10 + (c - 48).to_i64()
+        }
+        i += 1
+    }
+    if !ok {
+        return .None
+    }
+    let delta = acc * mult * dur_ns_per_sec
+    if sign == dur_byte_dash {
+        .Some(now_ns - delta)
+    } else {
+        .Some(now_ns + delta)
+    }
+}
+
+// ─── dur_parse_at ─────────────────────────────────────────────────────────
+
+/// Resolve `spec` to absolute epoch nanoseconds, given the current clock.
+///
+/// Accepted specs:
+///   relative offsets  `+30s` `+15m` `+6h` `+7d` `+2w` (and `-` variants)
+///   keywords          `now`, `today` (UTC midnight), `tomorrow` (UTC midnight + 1d)
+///   ISO dates         `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`, UTC
+///   raw integer       `1700000000000000000` — epoch nanoseconds, verbatim
+///
+/// Keywords are lowercase. Surrounding whitespace is ignored.
+pub fn dur_parse_at(spec: str, now_ns: i64) -> Result<i64, str> {
+    let text = spec.trim().clone()
+    if text.is_empty() {
+        return .Err("duration spec is empty")
+    }
+    if text == "now" {
+        return .Ok(now_ns)
+    }
+    if text == "today" {
+        return .Ok(dur_day_start(now_ns))
+    }
+    if text == "tomorrow" {
+        return .Ok(dur_day_start(now_ns) + dur_ns_per_day)
+    }
+    if dur_is_iso_shape(text) {
+        let iso = dur_iso_epoch_ns(text)
+        if iso is .Some(v) {
+            return .Ok(v)
+        }
+        return .Err("invalid ISO date (want YYYY-MM-DD or YYYY-MM-DD HH:MM:SS in UTC): ${text}")
+    }
+    let off = dur_parse_offset(text, now_ns)
+    if off is .Some(v) {
+        return .Ok(v)
+    }
+    if text.byte(0) == dur_byte_dash {
+        let mag = dur_field(text, 1, text.len() - 1)
+        if mag is .Some(v) {
+            return .Ok(-v)
+        }
+        return .Err("unrecognized duration or date: ${text}")
+    }
+    let raw = dur_digits(text)
+    if raw is .Some(v) {
+        return .Ok(v)
+    }
+    .Err("unrecognized duration or date: ${text}")
+}
+
+// ─── dur_parse_ttl_secs ───────────────────────────────────────────────────
+
+/// A TTL in seconds: `30s` `15m` `6h` `7d` `2w`, or a bare positive integer
+/// (`300`) meaning seconds. A leading `+` is accepted. Zero, negative and
+/// unitless-garbage specs are errors, never silent defaults.
+pub fn dur_parse_ttl_secs(spec: str) -> Result<i64, str> {
+    let text = spec.trim().clone()
+    if text.is_empty() {
+        return .Err("ttl spec is empty")
+    }
+    let start: u64 = if text.byte(0) == dur_byte_plus { 1 } else { 0 }
+    if start >= text.len() {
+        return .Err("ttl spec has no digits: ${text}")
+    }
+    let unit = dur_unit_secs(text.byte(text.len() - 1))
+    let mult = match unit {
+        .Some(u) => u
+        .None => 1
+    }
+    let end = if unit.is_some() { text.len() - 1 } else { text.len() }
+    if start >= end {
+        return .Err("ttl spec has no digits: ${text}")
+    }
+    let acc = dur_field(text, start, end - start)
+    let secs = match acc {
+        .Some(v) => v * mult
+        .None => return .Err("invalid ttl: ${text}")
+    }
+    if secs <= 0 {
+        return .Err("ttl must be positive: ${text}")
+    }
+    .Ok(secs)
+}
+
+// ─── dur_format_relative ──────────────────────────────────────────────────
+
+/// A magnitude in seconds, rendered with the largest fitting unit:
+/// s, m, h, d, w, mo (30d), y (365d). `secs` must be >= 1.
+pub fn dur_span_text(secs: i64) -> str {
+    if secs < 60 {
+        "${std.text.show(secs)}s"
+    } else if secs < 3600 {
+        "${std.text.show(secs / 60)}m"
+    } else if secs < 86400 {
+        "${std.text.show(secs / 3600)}h"
+    } else if secs < 604800 {
+        "${std.text.show(secs / 86400)}d"
+    } else if secs < 2592000 {
+        "${std.text.show(secs / 604800)}w"
+    } else if secs < 31536000 {
+        "${std.text.show(secs / 2592000)}mo"
+    } else {
+        "${std.text.show(secs / 31536000)}y"
+    }
+}
+
+/// Human text for `delta_ns` = now - then. Positive is the past (`5m ago`),
+/// negative is the future (`in 5m`), anything under a second either way is
+/// `just now`. Seconds are derived first so even `i64.MIN` cannot overflow.
+pub fn dur_format_relative(delta_ns: i64) -> str {
+    let future = delta_ns < 0
+    let abs_secs = if future {
+        -(delta_ns / dur_ns_per_sec)
+    } else {
+        delta_ns / dur_ns_per_sec
+    }
+    if abs_secs < 1 {
+        "just now"
+    } else if future {
+        "in ${dur_span_text(abs_secs)}"
+    } else {
+        "${dur_span_text(abs_secs)} ago"
+    }
+}
+
+// ─── tests ────────────────────────────────────────────────────────────────
+
+/// Unwrap a parse result for assertions, or the sentinel when it failed.
+priv fn dur_test_ns(r: Result<i64, str>) -> i64 {
+    match r {
+        .Ok(v) => v
+        .Err(_) => dur_test_bad
+    }
+}
+
+test "dur_parse_at understands the keywords now, today and tomorrow" {
+    let now: i64 = 1_700_000_000_000_000_000
+    assert dur_test_ns(dur_parse_at("now", now)) == now
+    // 1700000000 = 2023-11-14 22:13:20 UTC -> midnight is 2023-11-14 00:00:00 UTC
+    assert dur_test_ns(dur_parse_at("today", now)) == 1_699_920_000_000_000_000
+    assert dur_test_ns(dur_parse_at("tomorrow", now)) == 1_699_920_000_000_000_000 + dur_ns_per_day
+    // surrounding whitespace is ignored
+    assert dur_test_ns(dur_parse_at("  now  ", now)) == now
+    assert dur_test_ns(dur_parse_at(" tomorrow", now)) == 1_699_920_000_000_000_000 + dur_ns_per_day
+    // pre-epoch midnight floors instead of truncating toward the epoch
+    assert dur_test_ns(dur_parse_at("today", -1)) == -dur_ns_per_day
+    assert dur_ns_per_day == 86400 * dur_ns_per_sec
+}
+
+test "dur_parse_at applies relative offsets on top of the clock" {
+    let now: i64 = 1_700_000_000_000_000_000
+    assert dur_test_ns(dur_parse_at("+30s", now)) == now + 30 * dur_ns_per_sec
+    assert dur_test_ns(dur_parse_at("+15m", now)) == now + 900 * dur_ns_per_sec
+    assert dur_test_ns(dur_parse_at("+6h", now)) == now + 21_600 * dur_ns_per_sec
+    assert dur_test_ns(dur_parse_at("+7d", now)) == now + 604_800 * dur_ns_per_sec
+    assert dur_test_ns(dur_parse_at("+2w", now)) == now + 1_209_600 * dur_ns_per_sec
+    // negative offsets come for free from the same code path
+    assert dur_test_ns(dur_parse_at("-30s", now)) == now - 30 * dur_ns_per_sec
+    assert dur_test_ns(dur_parse_at("-2w", now)) == now - 1_209_600 * dur_ns_per_sec
+    // zero is a legal offset
+    assert dur_test_ns(dur_parse_at("+0s", now)) == now
+    // offsets are pure: the clock handed in is never mutated
+    assert now == 1_700_000_000_000_000_000
+}
+
+test "dur_parse_at decodes ISO dates by pure civil-date math" {
+    // 1970-01-01 00:00:00 UTC is the epoch
+    assert dur_test_ns(dur_parse_at("1970-01-01", 0)) == 0
+    assert dur_test_ns(dur_parse_at("1970-01-01 00:00:00", 0)) == 0
+    // the day before the epoch: negative days-from-civil
+    assert dur_test_ns(dur_parse_at("1969-12-31", 0)) == -dur_ns_per_day
+    // leap day in a century leap year
+    assert dur_test_ns(dur_parse_at("2000-02-29", 0)) == 951_782_400 * dur_ns_per_sec
+    // leap day in a plain leap year, with a time of day
+    assert dur_test_ns(dur_parse_at("2024-02-29 12:34:56", 0)) == 1_709_210_096 * dur_ns_per_sec
+    // an ordinary day
+    assert dur_test_ns(dur_parse_at("2023-11-14", 0)) == 1_699_920_000 * dur_ns_per_sec
+    // 'T' separator is accepted alongside the space
+    assert dur_test_ns(dur_parse_at("2024-02-29T12:34:56", 0)) == 1_709_210_096 * dur_ns_per_sec
+    // a date ignores the clock it was handed
+    assert dur_test_ns(dur_parse_at("1970-01-01", 123_456_789_000_000_000)) == 0
+    // leap year helpers agree with the date parser
+    assert dur_is_leap(2024) && !dur_is_leap(2023) && dur_is_leap(2000) && !dur_is_leap(2100)
+    assert dur_days_in_month(2024, 2) == 29 && dur_days_in_month(2023, 2) == 28
+    assert dur_days_in_month(2023, 4) == 30 && dur_days_in_month(2023, 12) == 31
+}
+
+test "dur_parse_at rejects malformed and out-of-range ISO dates" {
+    assert dur_parse_at("2023-02-29", 0).is_err()             // 2023 is not a leap year
+    assert dur_parse_at("2100-02-29", 0).is_err()             // 2100 is not a leap year either
+    assert dur_parse_at("2023-13-01", 0).is_err()             // month 13
+    assert dur_parse_at("2023-00-10", 0).is_err()             // month 0
+    assert dur_parse_at("2023-11-31", 0).is_err()             // November has 30 days
+    assert dur_parse_at("2023-11-00", 0).is_err()             // day 0
+    assert dur_parse_at("0000-01-01", 0).is_err()             // year 0 is not a civil year
+    assert dur_parse_at("2023-11-14 24:00:00", 0).is_err()
+    assert dur_parse_at("2023-11-14 12:60:00", 0).is_err()
+    assert dur_parse_at("2023-11-14 12:00:60", 0).is_err()
+    assert dur_parse_at("2023-11-14 12:00", 0).is_err()       // truncated time
+    assert dur_parse_at("2023-11-14 1:2:3", 0).is_err()       // unpadded
+    assert dur_parse_at("2023-1-14", 0).is_err()              // unpadded month
+    assert dur_parse_at("2023-11-14 12:00:00 extra", 0).is_err()
+    assert dur_parse_at("2023/11/14", 0).is_err()             // wrong separators
+    assert dur_parse_at("2023-11-14x12:00:00", 0).is_err()    // wrong date/time separator
+}
+
+test "dur_parse_at passes raw integer epoch nanoseconds straight through" {
+    assert dur_test_ns(dur_parse_at("0", 999)) == 0
+    assert dur_test_ns(dur_parse_at("1700000000000000000", 0)) == 1_700_000_000_000_000_000
+    assert dur_test_ns(dur_parse_at("-5000", 0)) == -5000
+    // an integer is never re-based onto the clock
+    assert dur_test_ns(dur_parse_at("123", 999_999)) == 123
+}
+
+test "dur_parse_at refuses specs it cannot resolve" {
+    assert dur_parse_at("", 0).is_err()
+    assert dur_parse_at("   ", 0).is_err()
+    assert dur_parse_at("soon", 0).is_err()
+    assert dur_parse_at("later", 0).is_err()
+    assert dur_parse_at("+30", 0).is_err()          // offset without a unit
+    assert dur_parse_at("+30x", 0).is_err()         // unknown unit
+    assert dur_parse_at("+s", 0).is_err()           // unit without digits
+    assert dur_parse_at("+1d2h", 0).is_err()        // compound offsets are not a unit
+    assert dur_parse_at("30s", 0).is_err()          // a bare offset needs its sign
+    assert dur_parse_at("1_000", 0).is_err()        // underscores are not digits
+    assert dur_parse_at("+", 0).is_err()
+    assert dur_parse_at("-", 0).is_err()
+}
+
+test "dur_parse_ttl_secs converts every unit to seconds" {
+    assert dur_test_ns(dur_parse_ttl_secs("30s")) == 30
+    assert dur_test_ns(dur_parse_ttl_secs("15m")) == 900
+    assert dur_test_ns(dur_parse_ttl_secs("6h")) == 21_600
+    assert dur_test_ns(dur_parse_ttl_secs("7d")) == 604_800
+    assert dur_test_ns(dur_parse_ttl_secs("2w")) == 1_209_600
+    // bare integer seconds
+    assert dur_test_ns(dur_parse_ttl_secs("300")) == 300
+    assert dur_test_ns(dur_parse_ttl_secs("1")) == 1
+    // a leading '+', and surrounding whitespace, are tolerated
+    assert dur_test_ns(dur_parse_ttl_secs("+15m")) == 900
+    assert dur_test_ns(dur_parse_ttl_secs("  45m  ")) == 2700
+    // big units stay exact
+    assert dur_test_ns(dur_parse_ttl_secs("52w")) == 31_449_600
+}
+
+test "dur_parse_ttl_secs rejects anything that is not a positive duration" {
+    assert dur_parse_ttl_secs("").is_err()
+    assert dur_parse_ttl_secs("   ").is_err()
+    assert dur_parse_ttl_secs("0").is_err()
+    assert dur_parse_ttl_secs("0s").is_err()
+    assert dur_parse_ttl_secs("0m").is_err()
+    assert dur_parse_ttl_secs("-5").is_err()
+    assert dur_parse_ttl_secs("-5m").is_err()
+    assert dur_parse_ttl_secs("5x").is_err()      // unknown unit
+    assert dur_parse_ttl_secs("m").is_err()       // unit without digits
+    assert dur_parse_ttl_secs("+").is_err()
+    assert dur_parse_ttl_secs("abc").is_err()
+    assert dur_parse_ttl_secs("1.5h").is_err()    // fractions are not supported
+    assert dur_parse_ttl_secs("5m10s").is_err()   // compound is not supported
+}
+
+test "dur_format_relative renders past, future and the just-now band" {
+    assert dur_format_relative(0) == "just now"
+    assert dur_format_relative(999_999_999) == "just now"
+    assert dur_format_relative(-999_999_999) == "just now"
+    assert dur_format_relative(1 * dur_ns_per_sec) == "1s ago"
+    assert dur_format_relative(45 * dur_ns_per_sec) == "45s ago"
+    assert dur_format_relative(-45 * dur_ns_per_sec) == "in 45s"
+    assert dur_format_relative(dur_ns_per_sec - 1) == "just now"
+}
+
+test "dur_format_relative walks the unit ladder at each boundary" {
+    assert dur_format_relative(59 * dur_ns_per_sec) == "59s ago"
+    assert dur_format_relative(60 * dur_ns_per_sec) == "1m ago"
+    assert dur_format_relative(3_599 * dur_ns_per_sec) == "59m ago"
+    assert dur_format_relative(3_600 * dur_ns_per_sec) == "1h ago"
+    assert dur_format_relative(86_399 * dur_ns_per_sec) == "23h ago"
+    assert dur_format_relative(86_400 * dur_ns_per_sec) == "1d ago"
+    assert dur_format_relative(6 * 86_400 * dur_ns_per_sec) == "6d ago"
+    assert dur_format_relative(7 * 86_400 * dur_ns_per_sec) == "1w ago"
+    assert dur_format_relative(29 * 86_400 * dur_ns_per_sec) == "4w ago"
+    assert dur_format_relative(30 * 86_400 * dur_ns_per_sec) == "1mo ago"
+    assert dur_format_relative(364 * 86_400 * dur_ns_per_sec) == "12mo ago"
+    assert dur_format_relative(365 * 86_400 * dur_ns_per_sec) == "1y ago"
+}
+
+test "dur_format_relative keeps future deltas in the future" {
+    assert dur_format_relative(-1 * dur_ns_per_sec) == "in 1s"
+    assert dur_format_relative(-60 * dur_ns_per_sec) == "in 1m"
+    assert dur_format_relative(-2 * 3600 * dur_ns_per_sec) == "in 2h"
+    assert dur_format_relative(-2 * 86_400 * dur_ns_per_sec) == "in 2d"
+    assert dur_format_relative(-14 * 86_400 * dur_ns_per_sec) == "in 2w"
+}
+
+test "dur round-trips a parsed spec through dur_format_relative" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let future = dur_test_ns(dur_parse_at("+2h", now))
+    assert dur_format_relative(now - future) == "in 2h"
+    assert dur_format_relative(future - now) == "2h ago"
+    let past = dur_test_ns(dur_parse_at("-15m", now))
+    assert dur_format_relative(now - past) == "15m ago"
+    let day = dur_test_ns(dur_parse_at("2023-11-14", now))
+    // 1700000000s is 2023-11-14 22:13:20 UTC, so that day's midnight is 22h back
+    assert dur_format_relative(now - day) == "22h ago"
+    // and a date beyond the clock reads as the future, from the same seam
+    let later = dur_test_ns(dur_parse_at("2024-02-29", now))
+    assert dur_format_relative(now - later) == "in 3mo"
+}

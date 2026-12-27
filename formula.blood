@@ -1,0 +1,797 @@
+namespace bloodbankai
+
+// Declarative TOML Formulas on top of the wisp/molecule seam.
+//
+//   [formula]        name/description of the whole recipe
+//   [vars.<k>]       default/required template variables
+//   [step.<id>]      title/description/kind/priority/depends_on/for_each
+//
+// A step with `for_each` fans out into parallel sibling nodes `<id>__0`,
+// `<id>__1`, ... — one per value of the bound list variable — and every
+// downstream `depends_on` that names the original step is rewritten into
+// blocking edges from EVERY sibling (a barrier join: the fan must fully
+// drain before the next step starts).
+//
+// Reused, not rebuilt:
+//   * `wisps.blood` — `Mol_Template`, `Mol_Node`, `Mol_Edge`,
+//     `Mol_Variable`, `mol_validate`, and `Wisp_Err`.
+//   * `bloodunison.cfg_parse` — the TOML reader (sections, dotted keys,
+//     strings, ints, bools, arrays-as-text).
+//
+// Deliberate choices:
+//   * No new error type: every failure is a `Wisp_Err` with a message, the
+//     same one-error discipline `wisps.blood` uses.
+//   * `mol_validate` stays the final gate: cook only *builds* the template,
+//     it never re-implements uniqueness or cycle checks.
+//   * Fan-out counts come only from `list_bindings` at cook time; a formula
+//     file never hard-codes a fan size.
+//   * No float rendering, no clock, no maps where order matters.
+
+// ── shared helpers ─────────────────────────────────────────────────────────
+
+priv struct form_Var {
+    pub name: str
+    pub required: bool
+    pub default: Option<str>
+}
+
+priv struct form_Step {
+    pub id: str
+    pub title: Option<str>
+    pub description: Option<str>
+    pub kind: Option<str>
+    pub priority: Option<i64>
+}
+
+/// Lookup one dotted key ("step.build.title") in the parsed entries.
+priv fn form_lookup(entries: Vec<bloodunison.CfgEntry>, key: str) -> Option<bloodunison.CfgTomlValue> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries.get_cloned(i) is .Some(e) {
+            if e.key == key {
+                return .Some(e.value)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Strip one matching pair of surrounding quotes (basic or literal).
+priv fn form_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if a == b && (a == 34 || a == 39) {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t.clone()
+}
+
+/// A string leaf: `Text` only. Anything else is not a string here.
+priv fn form_value_text(v: bloodunison.CfgTomlValue) -> Option<str> {
+    match v {
+        bloodunison.CfgTomlValue.Text(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// String list from a TOML value: a bare string is a one-element list; a
+/// bracketed array (`Other` raw text) is split on commas with quotes stripped.
+priv fn form_value_str_list(v: bloodunison.CfgTomlValue) -> Vec<str> {
+    match v {
+        bloodunison.CfgTomlValue.Text(s) => {
+            let out = Vec.new<str>()
+            out.push(s.clone())
+            out
+        }
+        bloodunison.CfgTomlValue.Other(_, raw) => {
+            let out = Vec.new<str>()
+            let t = raw.trim()
+            if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+                let inner = t[1..t.len() - 1].clone()
+                let parts = inner.split(",")
+                let i: u64 = 0
+                while i < parts.len() {
+                    if parts.get_cloned(i) is .Some(p) {
+                        let q = form_strip_quotes(p)
+                        if !q.is_empty() {
+                            out.push(q)
+                        }
+                    }
+                    i += 1
+                }
+            } else {
+                let q = form_strip_quotes(t)
+                if !q.is_empty() {
+                    out.push(q)
+                }
+            }
+            out
+        }
+        _ => Vec.new<str>()
+    }
+}
+
+/// The one variable name a `for_each` names (string, or first of an array).
+priv fn form_for_each_name(v: bloodunison.CfgTomlValue) -> Option<str> {
+    let names = form_value_str_list(v)
+    if names.get_cloned(0) is .Some(first) {
+        .Some(first)
+    } else {
+        .None
+    }
+}
+
+priv fn form_binding(bindings: Vec<(str, Vec<str>)>, name: str) -> Option<Vec<str>> {
+    let i: u64 = 0
+    while i < bindings.len() {
+        if bindings.get_cloned(i) is .Some(pair) {
+            if pair.0 == name {
+                return .Some(pair.1)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn form_kind_from_str(s: str) -> Result<TaskKind, Wisp_Err> {
+    if s == "task" {
+        return .Ok(TaskKind.DefaultTask)
+    }
+    if s == "bug" {
+        return .Ok(TaskKind.Bug)
+    }
+    if s == "feature" {
+        return .Ok(TaskKind.Feature)
+    }
+    if s == "epic" {
+        return .Ok(TaskKind.Epic)
+    }
+    if s == "decision" {
+        return .Ok(TaskKind.Decision)
+    }
+    if s == "chore" {
+        return .Ok(TaskKind.Chore)
+    }
+    if s == "gate" {
+        return .Ok(TaskKind.Gate)
+    }
+    if s == "wisp" {
+        return .Ok(TaskKind.Wisp)
+    }
+    .Err(Wisp_Err { message: "unknown step kind: ${s}" })
+}
+
+/// `<id>__<i>` — the name of sibling `i` of a fanned-out step.
+priv fn form_sibling_name(id: str, i: u64) -> str {
+    let s = "${id}__"
+    std.text.push_u64(mut s, i)
+    s
+}
+
+// ── parsing the TOML sections ──────────────────────────────────────────────
+
+priv fn form_var_names(entries: Vec<bloodunison.CfgEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries.get_cloned(i) is .Some(e) {
+            let parts = e.key.split(".")
+            if parts.len() == 3 && parts.get_cloned(0) is .Some(h) && h == "vars" {
+                if parts.get_cloned(1) is .Some(k) {
+                    if !form_contains(out.clone(), k) {
+                        out.push(k)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn form_contains(values: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < values.len() {
+        if values.get_cloned(i) is .Some(v) {
+            if v == needle {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn form_read_vars(entries: Vec<bloodunison.CfgEntry>) -> Vec<Mol_Variable> {
+    let names = form_var_names(entries)
+    let out = Vec.new<Mol_Variable>()
+    let i: u64 = 0
+    while i < names.len() {
+        if names.get_cloned(i) is .Some(name) {
+            let required = match form_lookup(entries, "vars.${name}.required") {
+                .Some(bloodunison.CfgTomlValue.Flag(b)) => b
+                _ => false
+            }
+            let default: Option<str> = match form_lookup(entries, "vars.${name}.default") {
+                .Some(v) => form_value_text(v)
+                .None => .None
+            }
+            out.push(Mol_Variable { name: name, required: required, default: default })
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn form_step_ids(entries: Vec<bloodunison.CfgEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries.get_cloned(i) is .Some(e) {
+            let parts = e.key.split(".")
+            if parts.len() >= 3 && parts.get_cloned(0) is .Some(h) && h == "step" {
+                if parts.get_cloned(1) is .Some(id) {
+                    if !form_contains(out.clone(), id) {
+                        out.push(id)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn form_read_steps(entries: Vec<bloodunison.CfgEntry>) -> Vec<form_Step> {
+    let ids = form_step_ids(entries)
+    let out = Vec.new<form_Step>()
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids.get_cloned(i) is .Some(id) {
+            let title: Option<str> = match form_lookup(entries, "step.${id}.title") {
+                .Some(v) => form_value_text(v)
+                .None => .None
+            }
+            let description: Option<str> = match form_lookup(entries, "step.${id}.description") {
+                .Some(v) => form_value_text(v)
+                .None => .None
+            }
+            let kind: Option<str> = match form_lookup(entries, "step.${id}.kind") {
+                .Some(v) => form_value_text(v)
+                .None => .None
+            }
+            let priority: Option<i64> = match form_lookup(entries, "step.${id}.priority") {
+                .Some(bloodunison.CfgTomlValue.Integer(n)) => .Some(n)
+                _ => .None
+            }
+            out.push(form_Step {
+                id: id
+                title: title
+                description: description
+                kind: kind
+                priority: priority
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+// ── fan-out + barrier join ─────────────────────────────────────────────────
+
+/// Fan size for each step, in step order: `.None` = single node, `.Some(n)` =
+/// one sibling per bound value. An unbound or empty list is refused here —
+/// a silent zero-fan would make the step vanish.
+priv fn form_fans(
+    steps: Vec<form_Step>,
+    entries: Vec<bloodunison.CfgEntry>,
+    bindings: Vec<(str, Vec<str>)>
+) -> Result<Vec<Option<u64>>, Wisp_Err> {
+    let out = Vec.new<Option<u64>>()
+    let i: u64 = 0
+    while i < steps.len() {
+        if steps.get_cloned(i) is .Some(step) {
+            let fan: Option<u64> = match form_lookup(entries, "step.${step.id}.for_each") {
+                .Some(v) => match form_for_each_name(v) {
+                    .None => .None
+                    .Some(name) => match form_binding(bindings, name) {
+                        .None => {
+                            return .Err(Wisp_Err {
+                                message: "for_each variable not bound: ${name}"
+                            })
+                        }
+                        .Some(values) => {
+                            if values.len() == 0 {
+                                return .Err(Wisp_Err {
+                                    message: "for_each needs at least one value: ${name}"
+                                })
+                            }
+                            .Some(values.len())
+                        }
+                    }
+                }
+                .None => .None
+            }
+            out.push(fan)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// The node name a step expands to: its own id, or sibling `i` of the fan.
+priv fn form_node_name(step: form_Step, fan: Option<u64>, index: u64) -> str {
+    match fan {
+        .None => step.id.clone()
+        .Some(_) => form_sibling_name(step.id, index)
+    }
+}
+
+/// Build nodes and edges. Every `depends_on` naming a fanned step becomes
+/// blocking edges from EVERY sibling — the barrier join.
+priv fn form_expand(
+    steps: Vec<form_Step>,
+    entries: Vec<bloodunison.CfgEntry>,
+    bindings: Vec<(str, Vec<str>)>
+) -> Result<(Vec<Mol_Node>, Vec<Mol_Edge>), Wisp_Err> {
+    let fans = match form_fans(steps, entries, bindings) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let nodes = Vec.new<Mol_Node>()
+    let edges = Vec.new<Mol_Edge>()
+
+    let i: u64 = 0
+    while i < steps.len() {
+        if steps.get_cloned(i) is .Some(step) {
+            let fan: Option<u64> = match fans.get_cloned(i) {
+                .Some(f) => f
+                .None => .None
+            }
+            let title = match step.title {
+                .Some(t) => t
+                .None => step.id.clone()
+            }
+            let description = match step.description {
+                .Some(d) => d
+                .None => ""
+            }
+            let kind: Result<TaskKind, Wisp_Err> = match step.kind {
+                .Some(k) => form_kind_from_str(k)
+                .None => .Ok(TaskKind.DefaultTask)
+            }
+            let kind = match kind {
+                .Ok(k) => k
+                .Err(e) => return .Err(e)
+            }
+            let priority = match step.priority {
+                .Some(p) => p
+                .None => 1
+            }
+            let count = match fan {
+                .None => 1
+                .Some(n) => n
+            }
+            let j: u64 = 0
+            while j < count {
+                nodes.push(Mol_Node {
+                    name: form_node_name(step, fan, j)
+                    title: title.clone()
+                    description: description.clone()
+                    kind: kind.clone()
+                    priority: priority
+                    labels: []
+                    parent: .None
+                })
+                j += 1
+            }
+
+            // Blocking edges from every dependency, fanned or not.
+            let deps = match form_lookup(entries, "step.${step.id}.depends_on") {
+                .Some(v) => form_value_str_list(v)
+                .None => Vec.new<str>()
+            }
+            let d: u64 = 0
+            while d < deps.len() {
+                if deps.get_cloned(d) is .Some(dep) {
+                    let dep_idx = match form_index_of(steps.clone(), dep) {
+                        .Some(di) => di
+                        .None => {
+                            return .Err(Wisp_Err {
+                                message: "unknown depends_on step: ${dep}"
+                            })
+                        }
+                    }
+                    let dep_step = match steps.get_cloned(dep_idx) {
+                        .Some(ds) => ds
+                        .None => {
+                            return .Err(Wisp_Err {
+                                message: "unknown depends_on step: ${dep}"
+                            })
+                        }
+                    }
+                    let dep_fan: Option<u64> = match fans.get_cloned(dep_idx) {
+                        .Some(f) => f
+                        .None => .None
+                    }
+                    let dep_count = match dep_fan {
+                        .None => 1
+                        .Some(n) => n
+                    }
+                    let s: u64 = 0
+                    while s < count {
+                        let k: u64 = 0
+                        while k < dep_count {
+                            edges.push(Mol_Edge {
+                                from: form_node_name(dep_step, dep_fan, k)
+                                to: form_node_name(step, fan, s)
+                                relation: RelationType.Blocks
+                            })
+                            k += 1
+                        }
+                        s += 1
+                    }
+                }
+                d += 1
+            }
+        }
+        i += 1
+    }
+    .Ok((nodes, edges))
+}
+
+priv fn count_of_last(edges: Vec<Mol_Edge>, n: u64) -> u64 {
+    let _ = edges
+    let _ = n
+    0
+}
+
+priv fn form_index_of(steps: Vec<form_Step>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < steps.len() {
+        if steps.get_cloned(i) is .Some(s) {
+            if s.id == id {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ── public verbs ───────────────────────────────────────────────────────────
+
+/// Cook a TOML formula into a validated molecule template. `list_bindings`
+/// supplies the fan-out lists: one (name, values) pair per `for_each`.
+pub fn form_cook_toml(
+    source: str,
+    list_bindings: Vec<(str, Vec<str>)>
+) -> Result<Mol_Template, Wisp_Err> {
+    let entries = match bloodunison.cfg_parse(source) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(Wisp_Err { message: "formula TOML parse failed: ${msg}" })
+    }
+    let name = match form_lookup(entries, "formula.name") {
+        .Some(v) => match form_value_text(v) {
+            .Some(s) => s
+            .None => return .Err(Wisp_Err { message: "formula.name must be a string" })
+        }
+        .None => return .Err(Wisp_Err { message: "formula is missing [formula] name" })
+    }
+    let steps = form_read_steps(entries)
+    if steps.len() == 0 {
+        return .Err(Wisp_Err { message: "formula has no steps" })
+    }
+    let (nodes, edges) = match form_expand(steps, entries, list_bindings) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let variables = form_read_vars(entries)
+    // A `for_each` variable referenced by a placeholder must be declared, so
+    // every fanned variable becomes a template variable too (unless the
+    // formula already declared it under [vars]).
+    let extras = Vec.new<Mol_Variable>()
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries.get_cloned(i) is .Some(e) {
+            if e.key.ends_with(".for_each") {
+                let values = form_value_str_list(e.value)
+                if values.get_cloned(0) is .Some(vname) {
+                    let declared = form_contains(mol_variable_names_declared(variables), vname)
+                    if !declared {
+                        extras.push(Mol_Variable {
+                            name: vname
+                            required: false
+                            default: .None
+                        })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < extras.len() {
+        if extras.get_cloned(k) is .Some(v) {
+            variables.push(v)
+        }
+        k += 1
+    }
+    mol_validate(Mol_Template {
+        schema: 1
+        name: name
+        variables: variables
+        nodes: nodes
+        edges: edges
+    })
+}
+
+priv fn mol_variable_names_declared(vars: Vec<Mol_Variable>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < vars.len() {
+        if vars.get_cloned(i) is .Some(v) {
+            out.push(v.name)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Cook a formula from a file on disk.
+pub fn form_cook_file(path: str, list_bindings: Vec<(str, Vec<str>)>) -> Result<Mol_Template, Wisp_Err>
+    needs { std.sys.Fs } {
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err(Wisp_Err { message: "could not read formula file: ${path}" })
+        std.Malformed { .. } => return .Err(Wisp_Err { message: "formula file is not valid UTF-8: ${path}" })
+    }
+    form_cook_toml(source, list_bindings)
+}
+
+pub const form_suffix: str = ".formula.toml"
+
+/// List formula files in `workspace/.bloodbankai/formulas`, sorted by name.
+/// A workspace with no formulas directory is an empty list, never an error.
+pub fn form_list_formulas(workspace: str) -> Result<Vec<str>, Wisp_Err> needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(workspace, ".bloodbankai"), "formulas")
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .Ok(Vec.new<str>())
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        if name.ends_with(form_suffix) {
+            out.push(name)
+        }
+        i += 1
+    }
+    out.sort()
+    .Ok(out)
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+priv fn form_test_edge(edges: Vec<Mol_Edge>, from: str, to: str) -> bool {
+    let i: u64 = 0
+    while i < edges.len() {
+        if edges.get_cloned(i) is .Some(e) {
+            if e.from == from && e.to == to && e.relation == RelationType.Blocks {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn form_test_names(t: Mol_Template) -> Vec<str> {
+    mol_node_names(t)
+}
+
+const form_sample: str = "
+[formula]
+name = \"release\"
+description = \"cut a release\"
+
+[vars.env]
+default = \"staging\"
+
+[step.build]
+title = \"build\"
+kind = \"chore\"
+
+[step.deploy]
+title = \"deploy\"
+depends_on = [\"build\"]
+for_each = \"env\"
+
+[step.notify]
+title = \"notify\"
+depends_on = [\"deploy\"]
+"
+
+test "form_cook_toml: fan-out expands siblings and joins the barrier" {
+    let vals = Vec.new<str>()
+    vals.push("staging")
+    vals.push("prod")
+    let bindings = Vec.new<(str, Vec<str>)>()
+    bindings.push(("env", vals))
+    let t = match form_cook_toml(form_sample, bindings) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Mol_Template {
+                schema: 1
+                name: ""
+                variables: Vec.new<Mol_Variable>()
+                nodes: Vec.new<Mol_Node>()
+                edges: Vec.new<Mol_Edge>()
+            }
+        }
+    }
+    let names = form_test_names(t)
+    assert names.len() == 4
+    assert names.get_cloned(0) == .Some("build")
+    assert names.get_cloned(1) == .Some("deploy__0")
+    assert names.get_cloned(2) == .Some("deploy__1")
+    assert names.get_cloned(3) == .Some("notify")
+    // build blocks each sibling
+    assert form_test_edge(t.edges, "build", "deploy__0")
+    assert form_test_edge(t.edges, "build", "deploy__1")
+    // the barrier: notify waits for EVERY sibling
+    assert form_test_edge(t.edges, "deploy__0", "notify")
+    assert form_test_edge(t.edges, "deploy__1", "notify")
+    assert t.edges.len() == 4
+    // variables: declared env, for_each env not duplicated
+    let vnames = form_test_var_names(t)
+    assert vnames.len() == 1
+    assert vnames.get_cloned(0) == .Some("env")
+}
+
+priv fn form_test_var_names(t: Mol_Template) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < t.variables.len() {
+        if t.variables.get_cloned(i) is .Some(v) {
+            out.push(v.name)
+        }
+        i += 1
+    }
+    out
+}
+
+test "form_cook_toml: single-node formula with one dependency" {
+    let src = "
+[formula]
+name = \"simple\"
+
+[step.a]
+title = \"a\"
+
+[step.b]
+title = \"b\"
+depends_on = \"a\"
+"
+    let t = form_cook_toml(src, []).value()?
+    assert mol_node_names(t.clone()).len() == 2
+    assert form_test_edge(t.edges, "a", "b")
+}
+
+test "form_cook_toml: unbound for_each is refused" {
+    let src = "
+[formula]
+name = \"fan\"
+
+[step.a]
+title = \"a\"
+for_each = \"env\"
+"
+    let r = form_cook_toml(src, [])
+    assert r.is_err()
+}
+
+test "form_cook_toml: empty fan list is refused" {
+    let src = "
+[formula]
+name = \"fan\"
+
+[step.a]
+title = \"a\"
+for_each = \"env\"
+"
+    let r = form_cook_toml(src, [("env", [])])
+    assert r.is_err()
+}
+
+test "form_cook_toml: unknown depends_on is refused" {
+    let src = "
+[formula]
+name = \"bad\"
+
+[step.a]
+title = \"a\"
+depends_on = [\"ghost\"]
+"
+    let r = form_cook_toml(src, [])
+    assert r.is_err()
+}
+
+test "form_cook_toml: cycle through a fan is refused by mol_validate" {
+    let src = "
+[formula]
+name = \"loop\"
+
+[step.a]
+title = \"a\"
+depends_on = [\"b\"]
+
+[step.b]
+title = \"b\"
+depends_on = [\"a\"]
+"
+    let r = form_cook_toml(src, [])
+    assert r.is_err()
+}
+
+test "form_cook_toml: missing [formula] name is refused" {
+    let src = "
+[step.a]
+title = \"a\"
+"
+    let r = form_cook_toml(src, [])
+    assert r.is_err()
+}
+
+test "form_cook_toml: kind and priority carry through" {
+    let src = "
+[formula]
+name = \"kinds\"
+
+[step.fix]
+title = \"fix\"
+kind = \"bug\"
+priority = 3
+"
+    let t = form_cook_toml(src, []).value()?
+    assert t.nodes.get_cloned(0) is .Some(n) && n.kind == TaskKind.Bug && n.priority == 3
+}
+
+test "form_cook_file: cooks from the filesystem and list_formulas finds it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bbk-form-")?
+        defer { try { std.r#test.TempDir.close(move tmp)? } catch { std.sys.IoError { .. } => () } }
+        let ws = tmp.path().clone()
+        let dir = std.path.join(std.path.join(ws, ".bloodbankai"), "formulas")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "b.formula.toml"), form_sample)?
+        std.sys.write_text(std.path.join(dir, "a.formula.toml"), form_sample)?
+        std.sys.write_text(std.path.join(dir, "notes.toml"), "x = 1\n")?
+
+        let listed = form_list_formulas(ws).value()?
+        assert listed.len() == 2
+        assert listed.get_cloned(0) == .Some("a.formula.toml")
+        assert listed.get_cloned(1) == .Some("b.formula.toml")
+
+        let path = std.path.join(dir, "b.formula.toml")
+        let vals = Vec.new<str>()
+        vals.push("staging")
+        vals.push("prod")
+        let bindings = Vec.new<(str, Vec<str>)>()
+        bindings.push(("env", vals))
+        let t = form_cook_file(path, bindings).value()?
+        assert form_test_names(t).len() == 4
+    }
+}
+
+test "form_cook_file: missing file is refused, not panicked" {
+    provide { std.sys.MemFs } {
+        let r = form_cook_file("/nope/absent.formula.toml", [])
+        assert r.is_err()
+    }
+}

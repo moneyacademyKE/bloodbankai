@@ -1,0 +1,1025 @@
+namespace bloodbankai
+
+// ── Wave-2 CLI dispatch ───────────────────────────────────────────────────
+//
+// One dispatcher for the verbs the Wave 2 modules own:
+//   mcp     — one MCP protocol line, routed through `bmcp_service_route`
+//   rule    — register / approve / revoke / eval / list / show / audits / metrics
+//   gate    — summary / resolve / list
+//   wisp    — create / list / promote / burn / gc
+//   mol     — instantiate / list
+//   memory  — remember / list
+//   compact — retire closed tasks into the archive
+//   backup  — list / preview / restore / prune
+//
+// Two front-ends, one core:
+//   * `bdisp_dispatch` — the operator-facing verbs.
+//   * `bdisp_mcp` — one MCP line, authorised by `bmcp_authorize_request`,
+//     routed by `bmcp_service_route`, answered by `bmcp_service_reply`.
+// Both call the same `bdisp_core_*` functions, so a verb and its matching MCP
+// tool can never drift apart: there is one implementation per operation.
+//
+// The dispatcher's error is a plain `str`: a CLI refusal is text, and one
+// shape keeps every `?` legal without a variant zoo.
+//
+// SCOPE: every verb `main.blood` owns (create, list, ready, update, dep,
+// sync, llm, ...) answers `.None` — this file does not own them, does not
+// shadow them, and does not answer for them. An unknown verb also answers
+// `.None`, so `main.blood` reports its own usage rather than this file
+// guessing.
+
+/// The verbs `main.blood` owns: this dispatcher hands them straight back.
+pub fn bdisp_is_main_verb(verb: str) -> bool {
+    match verb {
+        "init"
+        | "create"
+        | "list"
+        | "ready"
+        | "blocked"
+        | "count"
+        | "cycles"
+        | "duplicates"
+        | "stale"
+        | "update"
+        | "dep"
+        | "reclaim"
+        | "show"
+        | "inspect"
+        | "epic"
+        | "history"
+        | "export"
+        | "analytics"
+        | "search"
+        | "sync"
+        | "llm" => true
+        _ => false
+    }
+}
+
+/// The usage text for the verbs this file owns.
+pub fn bdisp_usage() -> str {
+    let lines = Vec.new<str>()
+    lines.push("bankai — content-addressed task-memory mesh (wave-2 verbs)")
+    lines.push("")
+    lines.push("  bankai mcp <json-line>")
+    lines.push("  bankai rule register <name> <source> | rule approve <hash> | rule revoke <hash>")
+    lines.push("  bankai rule show <hash> | rule eval <hash> [--caller NAME] [--task ID]")
+    lines.push("  bankai rule list | rule audits [hash] | rule metrics")
+    lines.push("  bankai gate summary <id> | gate resolve <id> [--reason R] [--actor A] [--dry-run]")
+    lines.push("  bankai gate list [--state all|open|pending]")
+    lines.push("  bankai wisp create <title> [--description D] [--ttl S] [--expires-at NS] [--id ID]")
+    lines.push("  bankai wisp list [--state all|active|expired] | wisp promote <id> | wisp burn <id>")
+    lines.push("  bankai wisp gc [--dry-run]")
+    lines.push("  bankai mol list | mol instantiate <template> [name=value]... [--idempotency-key K]")
+    lines.push("  bankai memory remember <text> | memory list")
+    lines.push("  bankai compact")
+    lines.push("  bankai backup list | backup preview <path> | backup restore <path> | backup prune [--keep N]")
+    lines.push("  bankai usage")
+    std.text.join(lines, "\n")
+}
+
+/// Drop the first argument.
+pub fn bdisp_drop_first(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Value of `--flag`, or `fallback`.
+pub fn bdisp_flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    fallback.clone()
+}
+
+/// Is `--flag` present?
+pub fn bdisp_has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The index of `needle` in `items`, when present.
+pub fn bdisp_index_of(items: Vec<str>, needle: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whole seconds from a nanosecond timestamp — the MCP capability clock.
+pub fn bdisp_seconds(now: i64) -> i64 {
+    now / 1_000_000_000
+}
+
+/// A stable id derived from a seed: "bk-" plus twelve hex characters.
+pub fn bdisp_derive_id(seed: str) -> str {
+    let hex = bloodunison.hash_to_hex(bloodunison.hash_str(seed))
+    "bk-${hex[0..12].clone()}"
+}
+
+/// Every live task in the workspace store.
+pub fn bdisp_load_tasks(workspace: str) -> Result<Vec<Task>, str> needs { std.sys.Fs } {
+    match bcli_load_tasks(workspace) {
+        .Ok(tasks) => .Ok(tasks)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// Write one task as a new revision.
+pub fn bdisp_store_task(workspace: str, task: Task) -> Result<(), str> needs { std.sys.Fs } {
+    match bcli_store_task(workspace, task) {
+        .Ok(rev) => .Ok(())
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// The local trust policy (the gate and rule owners read it).
+pub fn bdisp_load_policy(workspace: str) -> Result<bloodunison.TrustPolicy, str>
+    needs { std.sys.Fs } {
+    match bcli_load_policy(workspace) {
+        .Ok(pol) => .Ok(pol)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+// ── rule core (rules.blood) ───────────────────────────────────────────────
+
+/// Register an unapproved rule artifact.
+pub fn bdisp_core_rule_register(
+    workspace: str,
+    name: str,
+    source: str
+) -> Result<str, str> needs { std.sys.Fs } {
+    match rule_svc_register(workspace, name, source) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// Every registered rule artifact.
+pub fn bdisp_core_rule_list(workspace: str) -> Result<str, str> needs { std.sys.Fs } {
+    match rule_svc_list(workspace) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// One rule artifact, including its source and approval state.
+pub fn bdisp_core_rule_show(workspace: str, hash: str) -> Result<str, str> needs { std.sys.Fs } {
+    match rule_svc_show(workspace, hash) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// Approve a rule hash.
+pub fn bdisp_core_rule_approve(workspace: str, hash: str) -> Result<str, str> needs { std.sys.Fs } {
+    match rule_svc_approve(workspace, hash) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// Withdraw a rule approval.
+pub fn bdisp_core_rule_revoke(workspace: str, hash: str) -> Result<str, str> needs { std.sys.Fs } {
+    match rule_svc_revoke(workspace, hash) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// Evaluate an approved rule against the optional task view.
+pub fn bdisp_core_rule_eval(
+    workspace: str,
+    hash: str,
+    options: Vec<str>
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    match rule_svc_evaluate(workspace, hash, options) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// The durable rule audit stream (an empty hash selects the whole log).
+pub fn bdisp_core_rule_audits(workspace: str, hash: str) -> Result<str, str>
+    needs { std.sys.Fs } {
+    match rule_svc_audits(workspace, hash) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+// ── gate core (gates.blood) ───────────────────────────────────────────────
+//
+// The gate ledger is a value in this port (`gate_Ledger`), not a durable
+// store, so the CLI threads an empty ledger: the gate HEAD and its audit
+// trail live in the value the gate owner hands back. What the CLI does
+// persist is the resolved gate document itself — that is the decision an
+// operator reads later.
+
+/// Every gate matching `--state` (`all`, `open` or `pending`).
+pub fn bdisp_core_gate_list(
+    workspace: str,
+    wanted: str,
+    now: i64
+) -> Result<str, str> needs { std.sys.Fs } {
+    let tasks = bdisp_load_tasks(workspace.clone())?
+    let pol = bdisp_load_policy(workspace.clone())?
+    match gate_list_json(pol, gate_empty_ledger(), tasks, wanted, now) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// One gate's summary: its state, its reasons, its waiters and its
+/// escalation request.
+pub fn bdisp_core_gate_summary(workspace: str, id: str, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    let tasks = bdisp_load_tasks(workspace.clone())?
+    let pol = bdisp_load_policy(workspace.clone())?
+    let gate = match gate_find_gate(tasks.clone(), id.clone()) {
+        .Ok(found) => found
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let summary = gate_summary(gate, pol, gate_empty_ledger(), tasks, now)
+    .Ok(std.json.encode(summary))
+}
+
+/// One gate's full story: evaluation, escalation and audit trail.
+pub fn bdisp_core_gate_show(workspace: str, id: str, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    let tasks = bdisp_load_tasks(workspace.clone())?
+    let pol = bdisp_load_policy(workspace.clone())?
+    match gate_show_json(pol, gate_empty_ledger(), tasks, id, now) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// Resolve a gate. `--dry-run` previews and writes nothing; otherwise the
+/// resolved head is persisted as a new revision of the gate document.
+pub fn bdisp_core_gate_resolve(
+    workspace: str,
+    id: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, str> needs { std.sys.Fs } {
+    let tasks = bdisp_load_tasks(workspace.clone())?
+    let pol = bdisp_load_policy(workspace.clone())?
+    let gate = match gate_find_gate(tasks.clone(), id.clone()) {
+        .Ok(found) => found
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let dry_run = gate_has_flag(args.clone(), "--dry-run")
+    let already_open = gate.gate_satisfied
+    let outcome = match gate_resolve_with(pol, gate_empty_ledger(), tasks, id.clone(), args, now) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let body = outcome.1
+    if !dry_run && !already_open {
+        let updated = gate_with_flag(gate, true, now)
+        bdisp_store_task(workspace, updated)?
+    }
+    .Ok(body)
+}
+
+// ── wisp core (wisps.blood) ───────────────────────────────────────────────
+
+/// Create a wisp task: a `TaskKind.Wisp` document with an optional expiry.
+pub fn bdisp_wisp_task(
+    id: str,
+    title: str,
+    description: str,
+    now: i64
+) -> Task {
+    bld_build_full(
+        id.clone(),
+        title.clone(),
+        description.clone(),
+        TaskStatus.Open,
+        .None,
+        1,
+        now,
+        now,
+        [],
+        [],
+        .None,
+        TaskKind.Wisp
+    )
+}
+
+/// `wisp create <title> [--description D] [--ttl S] [--expires-at NS] [--id ID]`
+pub fn bdisp_core_wisp_create(
+    workspace: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, str> needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: wisp create <title> [--description D] [--ttl S] [--expires-at NS]".clone())
+    }
+    let title = args[0].clone()
+    let description = bdisp_flag_value(args.clone(), "--description", "")
+    let seed = "${workspace}|${title}|${now}"
+    let id = bdisp_flag_value(args.clone(), "--id", bdisp_derive_id(seed))
+    let task = bdisp_wisp_task(id, title, description, now)
+    match wisp_create(workspace, task, args, now) {
+        .Ok(created) => .Ok(serde_task_to_json_string(created))
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// `wisp list [--state all|active|expired]`
+pub fn bdisp_core_wisp_list(workspace: str, args: Vec<str>, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    match wisp_list(workspace, args, now) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// `wisp promote <id> [--actor A] [--reason R]`
+pub fn bdisp_core_wisp_promote(
+    workspace: str,
+    id: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, str> needs { std.sys.Fs } {
+    match wisp_promote(workspace, id, args, now) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// `wisp burn <id> [--actor A] [--reason R]`
+pub fn bdisp_core_wisp_burn(
+    workspace: str,
+    id: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, str> needs { std.sys.Fs } {
+    match wisp_burn(workspace, id, args, now) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// `wisp gc [--dry-run] [--actor A] [--reason R]`
+pub fn bdisp_core_wisp_gc(workspace: str, args: Vec<str>, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    match wisp_gc(workspace, args, now) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+// ── molecule core (wisps.blood) ───────────────────────────────────────────
+
+/// Every registered molecule template.
+pub fn bdisp_core_mol_list(workspace: str) -> Result<str, str> needs { std.sys.Fs } {
+    match mol_list_templates(workspace) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+/// The `name=value` bindings in `args`, and the idempotency key beside them.
+/// A flag and its value are never bindings.
+pub fn bdisp_mol_bindings(args: Vec<str>) -> (Vec<str>, str) {
+    let bindings = Vec.new<str>()
+    let key = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        if word == "--idempotency-key" {
+            if i + 1 < args.len() {
+                key = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            if !word.starts_with("--") {
+                bindings.push(word)
+            }
+            i += 1
+        }
+    }
+    (bindings, key)
+}
+
+/// `mol instantiate <template> [name=value]... [--idempotency-key K]`
+pub fn bdisp_core_mol_instantiate(
+    workspace: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, str> needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: mol instantiate <template> [name=value]... [--idempotency-key K]".clone())
+    }
+    let reference = args[0].clone()
+    let rest = bdisp_drop_first(args)
+    let parsed = bdisp_mol_bindings(rest)
+    let bindings = parsed.0
+    let key = parsed.1
+    if key == "" {
+        let joined = std.text.join(bindings.clone(), ",")
+        key = bdisp_derive_id("${reference}|${joined}")
+    }
+    match mol_instantiate(workspace, reference, bindings, key, now) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e.message.clone())
+    }
+}
+
+// ── memory core (memory.blood) ────────────────────────────────────────────
+
+/// `memory remember <text>` — the whole tail is the text.
+pub fn bdisp_core_memory_remember(
+    workspace: str,
+    args: Vec<str>,
+    now: i64
+) -> Result<str, str> needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: memory remember <text>".clone())
+    }
+    let text = std.text.join(args, " ")
+    match mem_remember(workspace, text, now) {
+        .Ok(m) => .Ok(mem_to_json_string(m))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `memory list` — every memory as a JSON array.
+pub fn bdisp_core_memory_list(workspace: str) -> Result<str, str> needs { std.sys.Fs } {
+    let memories = match mem_all(workspace) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < memories.len() {
+        if memories.get_view(i) is .Some(m) {
+            parts.push(mem_to_json_string(m.clone()))
+        }
+        i += 1
+    }
+    .Ok("[${std.text.join(parts, ",")}]")
+}
+
+// ── compaction core (memory.blood) ─────────────────────────────────────────
+
+/// `compact [--tasks PATH]` — retire closed tasks into the archive.
+pub fn bdisp_core_compact(workspace: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let fallback = std.path.join(workspace.clone(), "tasks.jsonl")
+    let tasks_path = bdisp_flag_value(args, "--tasks", fallback)
+    match cmp_run(workspace, tasks_path) {
+        .Ok(body) => .Ok(body)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ── backup core (memory.blood) ────────────────────────────────────────────
+
+/// `backup list` — every catalogued backup with its validity.
+pub fn bdisp_core_backup_list(workspace: str) -> Result<str, str> needs { std.sys.Fs } {
+    let entries = bak_catalog(workspace)
+    let parts = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries.get_view(i) is .Some(entry) {
+            parts.push(bdisp_backup_entry_json(entry.path.clone(), entry.task_count, entry.valid))
+        }
+        i += 1
+    }
+    .Ok("[${std.text.join(parts, ",")}]")
+}
+
+/// One backup catalog entry as JSON.
+pub fn bdisp_backup_entry_json(path: str, task_count: u64, valid: bool) -> str {
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("path", path))
+    fields.push(bcli_field_raw("task_count", bcli_json_u64(task_count)))
+    fields.push(bcli_field_raw("valid", bcli_json_bool(valid)))
+    bcli_obj(fields)
+}
+
+/// `backup preview <path>` — how many tasks live where.
+pub fn bdisp_core_backup_preview(workspace: str, path: str) -> Result<str, str>
+    needs { std.sys.Fs } {
+    match bak_preview_restore(workspace, path) {
+        .Ok(preview) => {
+            let fields = Vec.new<(str, str)>()
+            fields.push(bcli_field_raw("current_count", bcli_json_u64(preview.current_count)))
+            fields.push(bcli_field_raw("backup_count", bcli_json_u64(preview.backup_count)))
+            .Ok(bcli_obj(fields))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `backup restore <path>` — restore a validated backup over the store.
+pub fn bdisp_core_backup_restore(workspace: str, path: str) -> Result<str, str>
+    needs { std.sys.Fs } {
+    match bak_restore(workspace, path.clone()) {
+        .Ok(_) => {
+            let fields = Vec.new<(str, str)>()
+            fields.push(bcli_field("restored", path))
+            .Ok(bcli_obj(fields))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// `backup prune [--keep N]` — keep the newest N backups.
+pub fn bdisp_core_backup_prune(workspace: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs } {
+    let keep = bcli_parse_limit(args, 5)
+    match bak_prune(workspace, keep) {
+        .Ok(count) => {
+            let fields = Vec.new<(str, str)>()
+            fields.push(bcli_field_raw("pruned", bcli_json_u64(count)))
+            fields.push(bcli_field_raw("kept", bcli_json_u64(keep)))
+            .Ok(bcli_obj(fields))
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+// ── the MCP lane (mcp.blood) ───────────────────────────────────────────────
+//
+// One line in, one envelope out. The route is decided by `bmcp_service_route`
+// (parse + authorize), the body is produced by the same `bdisp_core_*`
+// functions the CLI uses, and the envelope is rendered by
+// `bmcp_service_reply` — so a refused route can never carry a domain result.
+
+/// Turn a plain refusal into the MCP error shape.
+pub fn bdisp_to_mcp(result: Result<str, str>) -> Result<str, BmcpError> {
+    match result {
+        .Ok(body) => .Ok(body.clone())
+        .Err(message) => .Err(bmcp_error(message.clone()))
+    }
+}
+
+/// The MCP tool surface this dispatcher answers, one method per Wave-2 verb.
+pub fn bdisp_mcp_dispatch(
+    workspace: str,
+    method: str,
+    params: Vec<str>,
+    now: i64
+) -> Result<str, BmcpError> needs { std.sys.Fs, std.sys.Clock } {
+    if method == "rule_register" {
+        if params.len() < 2 {
+            return .Err(bmcp_error("rule_register needs a name and a source"))
+        }
+        return bdisp_to_mcp(bdisp_core_rule_register(workspace, params[0].clone(), params[1].clone()))
+    }
+    if method == "rule_list" {
+        return bdisp_to_mcp(bdisp_core_rule_list(workspace))
+    }
+    if method == "rule_show" {
+        if params.is_empty() {
+            return .Err(bmcp_error("rule_show needs a hash"))
+        }
+        return bdisp_to_mcp(bdisp_core_rule_show(workspace, params[0].clone()))
+    }
+    if method == "rule_approve" {
+        if params.is_empty() {
+            return .Err(bmcp_error("rule_approve needs a hash"))
+        }
+        return bdisp_to_mcp(bdisp_core_rule_approve(workspace, params[0].clone()))
+    }
+    if method == "rule_revoke" {
+        if params.is_empty() {
+            return .Err(bmcp_error("rule_revoke needs a hash"))
+        }
+        return bdisp_to_mcp(bdisp_core_rule_revoke(workspace, params[0].clone()))
+    }
+    if method == "rule_eval" {
+        if params.is_empty() {
+            return .Err(bmcp_error("rule_eval needs a hash"))
+        }
+        let options = params.slice(1, params.len())
+        return bdisp_to_mcp(bdisp_core_rule_eval(workspace, params[0].clone(), options))
+    }
+    if method == "rule_audit" {
+        let hash = if params.is_empty() { "".clone() } else { params[0].clone() }
+        return bdisp_to_mcp(bdisp_core_rule_audits(workspace, hash))
+    }
+    if method == "rule_metrics" {
+        return bdisp_to_mcp(bdisp_core_rule_metrics(workspace))
+    }
+    if method == "gate_list" {
+        let wanted = bdisp_flag_value(params, "--state", "all")
+        return bdisp_to_mcp(bdisp_core_gate_list(workspace, wanted, now))
+    }
+    if method == "gate_show" {
+        if params.is_empty() {
+            return .Err(bmcp_error("gate_show needs a gate id"))
+        }
+        return bdisp_to_mcp(bdisp_core_gate_show(workspace, params[0].clone(), now))
+    }
+    if method == "gate_resolve" {
+        if params.is_empty() {
+            return .Err(bmcp_error("gate_resolve needs a gate id"))
+        }
+        let rest = params.slice(1, params.len())
+        return bdisp_to_mcp(bdisp_core_gate_resolve(workspace, params[0].clone(), rest, now))
+    }
+    if method == "wisp_create" {
+        return bdisp_to_mcp(bdisp_core_wisp_create(workspace, params, now))
+    }
+    if method == "wisp_list" {
+        return bdisp_to_mcp(bdisp_core_wisp_list(workspace, params, now))
+    }
+    if method == "wisp_promote" {
+        if params.is_empty() {
+            return .Err(bmcp_error("wisp_promote needs a wisp id"))
+        }
+        let rest = params.slice(1, params.len())
+        return bdisp_to_mcp(bdisp_core_wisp_promote(workspace, params[0].clone(), rest, now))
+    }
+    if method == "wisp_burn" {
+        if params.is_empty() {
+            return .Err(bmcp_error("wisp_burn needs a wisp id"))
+        }
+        let rest = params.slice(1, params.len())
+        return bdisp_to_mcp(bdisp_core_wisp_burn(workspace, params[0].clone(), rest, now))
+    }
+    if method == "wisp_gc" {
+        return bdisp_to_mcp(bdisp_core_wisp_gc(workspace, params, now))
+    }
+    if method == "molecule_list" {
+        return bdisp_to_mcp(bdisp_core_mol_list(workspace))
+    }
+    if method == "molecule_instantiate" {
+        return bdisp_to_mcp(bdisp_core_mol_instantiate(workspace, params, now))
+    }
+    if method == "remember" {
+        return bdisp_to_mcp(bdisp_core_memory_remember(workspace, params, now))
+    }
+    if method == "memories" {
+        return bdisp_to_mcp(bdisp_core_memory_list(workspace))
+    }
+    if method == "compact" {
+        return bdisp_to_mcp(bdisp_core_compact(workspace, params))
+    }
+    if method == "backup_list" {
+        return bdisp_to_mcp(bdisp_core_backup_list(workspace))
+    }
+    if method == "backup_preview" {
+        if params.is_empty() {
+            return .Err(bmcp_error("backup_preview needs a path"))
+        }
+        return bdisp_to_mcp(bdisp_core_backup_preview(workspace, params[0].clone()))
+    }
+    if method == "backup_restore" {
+        if params.is_empty() {
+            return .Err(bmcp_error("backup_restore needs a path"))
+        }
+        return bdisp_to_mcp(bdisp_core_backup_restore(workspace, params[0].clone()))
+    }
+    if method == "backup_prune" {
+        return bdisp_to_mcp(bdisp_core_backup_prune(workspace, params))
+    }
+    .Err(bmcp_error("unsupported mcp method: ${method}"))
+}
+
+/// The local rule metrics view: the registry the rule owner records into,
+/// rebuilt from the durable artifact log.
+pub fn bdisp_core_rule_metrics(workspace: str) -> Result<str, str> needs { std.sys.Fs } {
+    let rows = match rule_store_list(workspace) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let approved: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(row) {
+            if row.approved {
+                approved += 1
+            }
+        }
+        i += 1
+    }
+    let reg = bloodunison.met_new()
+    let reg = bloodunison.met_counter(reg, "rule_artifacts", rows.len().to_i64())
+    let reg = bloodunison.met_counter(reg, "rule_approved", approved.to_i64())
+    .Ok(rule_metrics_snapshot(reg))
+}
+
+/// One MCP line: route it, dispatch it, render the envelope.
+pub fn bdisp_core_mcp(workspace: str, line: str, now: i64) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let secret = match bmcp_secret_load(workspace) {
+        .Ok(value) => value
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let route = bmcp_service_route(secret, line, bdisp_seconds(now))
+    match route.clone() {
+        BmcpRoute.Dispatch { id, method, params, .. } => {
+            let dispatched = bdisp_mcp_dispatch(workspace, method, params, now)
+            match bmcp_service_reply(route, dispatched) {
+                .Ok(body) => .Ok(body)
+                .Err(e) => .Err(e.message.clone())
+            }
+        }
+        BmcpRoute.Refused { .. } => {
+            match bmcp_service_reply(route, .Ok("".clone())) {
+                .Ok(body) => .Ok(body)
+                .Err(e) => .Err(e.message.clone())
+            }
+        }
+    }
+}
+
+// ── verb routing ───────────────────────────────────────────────────────────
+
+/// `rule <register|approve|revoke|eval|show|list|audits|metrics>`
+pub fn bdisp_rule_verb(workspace: str, args: Vec<str>, now: i64) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Clock } {
+    if args.is_empty() {
+        return .Err("usage: rule register|approve|revoke|eval|show|list|audits|metrics".clone())
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "register" {
+        if rest.len() < 2 {
+            return .Err("usage: rule register <name> <source>".clone())
+        }
+        return bdisp_core_rule_register(workspace, rest[0].clone(), rest[1].clone())
+    }
+    if verb == "approve" {
+        if rest.is_empty() {
+            return .Err("usage: rule approve <hash>".clone())
+        }
+        return bdisp_core_rule_approve(workspace, rest[0].clone())
+    }
+    if verb == "revoke" {
+        if rest.is_empty() {
+            return .Err("usage: rule revoke <hash>".clone())
+        }
+        return bdisp_core_rule_revoke(workspace, rest[0].clone())
+    }
+    if verb == "eval" {
+        if rest.is_empty() {
+            return .Err("usage: rule eval <hash> [--caller NAME] [--task ID]".clone())
+        }
+        let options = rest.slice(1, rest.len())
+        return bdisp_core_rule_eval(workspace, rest[0].clone(), options)
+    }
+    if verb == "show" {
+        if rest.is_empty() {
+            return .Err("usage: rule show <hash>".clone())
+        }
+        return bdisp_core_rule_show(workspace, rest[0].clone())
+    }
+    if verb == "list" {
+        return bdisp_core_rule_list(workspace)
+    }
+    if verb == "audits" {
+        let hash = if rest.is_empty() { "".clone() } else { rest[0].clone() }
+        return bdisp_core_rule_audits(workspace, hash)
+    }
+    if verb == "metrics" {
+        return bdisp_core_rule_metrics(workspace)
+    }
+    .Err("unknown rule verb: ${verb}".clone())
+}
+
+/// `gate <summary|show|resolve|list>`
+pub fn bdisp_gate_verb(workspace: str, args: Vec<str>, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: gate summary|show|resolve|list".clone())
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "summary" {
+        if rest.is_empty() {
+            return .Err("usage: gate summary <id>".clone())
+        }
+        return bdisp_core_gate_summary(workspace, rest[0].clone(), now)
+    }
+    if verb == "show" {
+        if rest.is_empty() {
+            return .Err("usage: gate show <id>".clone())
+        }
+        return bdisp_core_gate_show(workspace, rest[0].clone(), now)
+    }
+    if verb == "resolve" {
+        if rest.is_empty() {
+            return .Err("usage: gate resolve <id> [--reason R] [--actor A] [--dry-run]".clone())
+        }
+        let options = rest.slice(1, rest.len())
+        return bdisp_core_gate_resolve(workspace, rest[0].clone(), options, now)
+    }
+    if verb == "list" {
+        let wanted = bdisp_flag_value(rest, "--state", "all")
+        return bdisp_core_gate_list(workspace, wanted, now)
+    }
+    .Err("unknown gate verb: ${verb}".clone())
+}
+
+/// `wisp <create|list|promote|burn|gc>`
+pub fn bdisp_wisp_verb(workspace: str, args: Vec<str>, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: wisp create|list|promote|burn|gc".clone())
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "create" {
+        return bdisp_core_wisp_create(workspace, rest, now)
+    }
+    if verb == "list" {
+        return bdisp_core_wisp_list(workspace, rest, now)
+    }
+    if verb == "promote" {
+        if rest.is_empty() {
+            return .Err("usage: wisp promote <id>".clone())
+        }
+        let options = rest.slice(1, rest.len())
+        return bdisp_core_wisp_promote(workspace, rest[0].clone(), options, now)
+    }
+    if verb == "burn" {
+        if rest.is_empty() {
+            return .Err("usage: wisp burn <id>".clone())
+        }
+        let options = rest.slice(1, rest.len())
+        return bdisp_core_wisp_burn(workspace, rest[0].clone(), options, now)
+    }
+    if verb == "gc" {
+        return bdisp_core_wisp_gc(workspace, rest, now)
+    }
+    .Err("unknown wisp verb: ${verb}".clone())
+}
+
+/// `mol <list|instantiate>`
+pub fn bdisp_mol_verb(workspace: str, args: Vec<str>, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: mol list|instantiate".clone())
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "list" {
+        return bdisp_core_mol_list(workspace)
+    }
+    if verb == "instantiate" {
+        return bdisp_core_mol_instantiate(workspace, rest, now)
+    }
+    .Err("unknown mol verb: ${verb}".clone())
+}
+
+/// `memory <remember|list>`
+pub fn bdisp_memory_verb(workspace: str, args: Vec<str>, now: i64) -> Result<str, str>
+    needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: memory remember|list".clone())
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "remember" {
+        return bdisp_core_memory_remember(workspace, rest, now)
+    }
+    if verb == "list" {
+        return bdisp_core_memory_list(workspace)
+    }
+    .Err("unknown memory verb: ${verb}".clone())
+}
+
+/// `backup <list|preview|restore|prune>`
+pub fn bdisp_backup_verb(workspace: str, args: Vec<str>) -> Result<str, str>
+    needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err("usage: backup list|preview|restore|prune".clone())
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "list" {
+        return bdisp_core_backup_list(workspace)
+    }
+    if verb == "preview" {
+        if rest.is_empty() {
+            return .Err("usage: backup preview <path>".clone())
+        }
+        return bdisp_core_backup_preview(workspace, rest[0].clone())
+    }
+    if verb == "restore" {
+        if rest.is_empty() {
+            return .Err("usage: backup restore <path>".clone())
+        }
+        return bdisp_core_backup_restore(workspace, rest[0].clone())
+    }
+    if verb == "prune" {
+        return bdisp_core_backup_prune(workspace, rest)
+    }
+    .Err("unknown backup verb: ${verb}".clone())
+}
+
+// ── the dispatcher ──────────────────────────────────────────────────────────
+
+/// Dispatch one CLI invocation.
+///
+/// `.None` means "not mine": the verb belongs to `main.blood`, or it is not a
+/// verb at all. `main.blood` then answers with its own usage or its own
+/// implementation, and this file never shadows it.
+///
+/// `.Some(.Ok(body))` is the payload the operator sees. `.Some(.Err(message))`
+/// is a refusal with the reason in plain text.
+pub fn bdisp_dispatch(workspace: str, args: Vec<str>, now: i64) -> Option<Result<str, str>>
+    needs { std.sys.Fs, std.sys.Clock } {
+    if args.is_empty() {
+        return .None
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "usage" {
+        return .Some(.Ok(bdisp_usage()))
+    }
+    if bdisp_is_main_verb(verb.clone()) {
+        return .None
+    }
+    if verb == "mcp" {
+        let line = std.text.join(rest, " ")
+        return .Some(bdisp_core_mcp(workspace, line, now))
+    }
+    if verb == "rule" {
+        return .Some(bdisp_rule_verb(workspace, rest, now))
+    }
+    if verb == "gate" {
+        return .Some(bdisp_gate_verb(workspace, rest, now))
+    }
+    if verb == "wisp" {
+        return .Some(bdisp_wisp_verb(workspace, rest, now))
+    }
+    if verb == "mol" {
+        return .Some(bdisp_mol_verb(workspace, rest, now))
+    }
+    if verb == "memory" {
+        return .Some(bdisp_memory_verb(workspace, rest, now))
+    }
+    if verb == "compact" {
+        return .Some(bdisp_core_compact(workspace, rest))
+    }
+    if verb == "backup" {
+        return .Some(bdisp_backup_verb(workspace, rest))
+    }
+    .None
+}
+
+test "bdisp_dispatch returns None for main.blood verbs and usage for usage" {
+    provide { std.sys.Host } {
+        assert bdisp_dispatch("/tmp", ["list"], 100) is .None
+        assert bdisp_dispatch("/tmp", ["create", "hi"], 100) is .None
+        match bdisp_dispatch("/tmp", ["usage"], 100) {
+            .Some(.Ok(txt)) => {
+                assert txt.contains("rule")
+                assert txt.contains("wisp")
+                assert txt.contains("memory")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "bdisp_dispatch runs rule metrics and memory remember/list hermetically" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-disp-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path().clone()
+        match bdisp_dispatch(ws.clone(), ["rule", "metrics"], 1000) {
+            .Some(.Ok(out)) => assert out.starts_with("[")
+            _ => assert false
+        }
+        match bdisp_dispatch(ws.clone(), ["memory", "remember", "hello from cli_dispatch"], 1000) {
+            .Some(.Ok(out)) => assert out.contains("hello from cli_dispatch")
+            _ => assert false
+        }
+        match bdisp_dispatch(ws, ["memory", "list"], 1000) {
+            .Some(.Ok(out)) => assert out.contains("hello from cli_dispatch")
+            _ => assert false
+        }
+    }
+}

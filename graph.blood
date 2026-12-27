@@ -1,0 +1,1547 @@
+namespace bloodbankai
+
+// ─── Ported from bankai/src/bankai/graph.gleam ────────────────────────────
+//
+// SEMANTICS (unchanged from the Gleam source): a blocking relationship
+// `Relationship { target_id, relation }` on task T means "T cannot proceed
+// until target is satisfied". Ordinary work is satisfied only by Completed; a
+// Gate is satisfied by a manual fact, a due timer, or an already-verified
+// signed fact. ParentChild establishes hierarchy but never blocks readiness.
+// All other relation types (RelatesTo, Duplicates, Supersedes, RepliesTo,
+// DiscoveredFrom, Tracks, CausedBy, Validates) are informational.
+//
+// Gates and Wisps are satisfaction/scratch facts and never appear as
+// executable ready work. Blocks/WaitsFor/ConditionalBlocks edges are cycle
+// checked in the dep graph; ParentChild is cycle checked through the parent_id
+// chain; informational relations are not cycle checked.
+//
+// DELIBERATE DEVIATIONS from the Gleam source (data over ceremony):
+//   1. Membership sets are `Vec<str>` (`gph_member`), not Gleam's Set — no
+//      hash-set plumbing for graphs of this size.
+//   2. Ready/blocked queries return task ids in policy order rather than Task
+//      values, so no task must be deep-copied out of its owning vector.
+//   3. `readiness_explanation` returns an `GphExplanation` struct instead of an
+//      untyped JSON object: same policy, checked shape.
+//   4. Blocker rows keep insertion order (the Gleam JSON sorted by target_id);
+//      display ordering belongs to whoever renders them.
+
+@derive(Eq)
+pub struct GphEdge {
+    pub from: str
+    pub to: str
+}
+
+@derive(Eq)
+pub struct GphBlocker {
+    pub target_id: str
+    pub relation: str
+    pub present: bool
+    pub satisfied: bool
+    pub status: str
+}
+
+pub struct GphExplanation {
+    pub task_id: str
+    pub ready: bool
+    pub active: bool
+    pub executable: bool
+    pub status: str
+    pub deferred: bool
+    pub defer_until: Option<i64>
+    pub gate_open: bool
+    pub gate_satisfied: bool
+    pub gate_due: Option<i64>
+    pub claimable: bool
+    pub blockers: Vec<GphBlocker>
+}
+
+/// Returns true when a relationship type requires its target to be satisfied.
+pub fn gph_is_blocking_relation(rel: RelationType) -> bool {
+    match rel {
+        RelationType.Blocks => true
+        RelationType.WaitsFor => true
+        RelationType.ConditionalBlocks => true
+        RelationType.RelatesTo => false
+        RelationType.Duplicates => false
+        RelationType.Supersedes => false
+        RelationType.RepliesTo => false
+        RelationType.ParentChild => false
+        RelationType.DiscoveredFrom => false
+        RelationType.Tracks => false
+        RelationType.CausedBy => false
+        RelationType.Validates => false
+    }
+}
+
+pub fn gph_member(xs: Vec<str>, x: str) -> bool {
+    xs.contains(x)
+}
+
+pub fn gph_opt_clone(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+pub fn gph_opt_i64_copy(o: Option<i64>) -> Option<i64> {
+    match o {
+        .Some(v) => .Some(v)
+        .None => .None
+    }
+}
+
+pub fn gph_copy_strs(xs: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Dependency edges (dependent -> dependency) for one task's blocking
+/// relations. Blocks, WaitsFor and ConditionalBlocks all block.
+pub fn gph_dependency_edges(task: Task) -> Vec<GphEdge> {
+    let out = Vec.new<GphEdge>()
+    let i: u64 = 0
+    while i < task.relationships.len() {
+        if gph_is_blocking_relation(task.relationships[i].relation) {
+            out.push(GphEdge {
+                from: task.id.clone()
+                to: task.relationships[i].target_id.clone()
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// All dependency edges across a set of tasks.
+pub fn gph_all_edges(tasks: Vec<Task>) -> Vec<GphEdge> {
+    let out = Vec.new<GphEdge>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let j: u64 = 0
+        while j < tasks[i].relationships.len() {
+            if gph_is_blocking_relation(tasks[i].relationships[j].relation) {
+                out.push(GphEdge {
+                    from: tasks[i].id.clone()
+                    to: tasks[i].relationships[j].target_id.clone()
+                })
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Edges that participate in a dependency cycle. An edge `(a -> b)` means `a`
+/// depends on `b`; it is cyclic when `b` can reach `a`. Self-loops count.
+pub fn gph_cycle_edges(tasks: Vec<Task>) -> Vec<GphEdge> {
+    let edges = gph_all_edges(tasks)
+    let out = Vec.new<GphEdge>()
+    let i: u64 = 0
+    while i < edges.len() {
+        if gph_reaches(edges, edges[i].to.clone(), edges[i].from.clone()) {
+            out.push(GphEdge {
+                from: edges[i].from.clone()
+                to: edges[i].to.clone()
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Would adding edge `(from -> to)` (dependent -> dependency) create a cycle?
+/// Yes iff the dependency can already reach the dependent, or it is a
+/// self-loop. Used to gate `AddRelation`.
+pub fn gph_would_cycle(edges: Vec<GphEdge>, from: str, to: str) -> bool {
+    if from == to {
+        true
+    } else {
+        gph_reaches(edges, to, from)
+    }
+}
+
+/// Can `target` be reached from `start` following dependent -> dependency?
+pub fn gph_reaches(edges: Vec<GphEdge>, start: str, target: str) -> bool {
+    let stack = Vec.new<str>()
+    stack.push(start.clone())
+    let visited = Vec.new<str>()
+    let found = false
+    while !found && !stack.is_empty() {
+        let node = stack.pop() ?? ""
+        if node == target {
+            found = true
+        } else if !gph_member(visited, node) {
+            visited.push(node.clone())
+            let i: u64 = 0
+            while i < edges.len() {
+                if edges[i].from == node {
+                    stack.push(edges[i].to.clone())
+                }
+                i += 1
+            }
+        }
+    }
+    found
+}
+
+pub fn gph_find_index(tasks: Vec<Task>, id: str) -> Option<u64> {
+    let out: Option<u64> = .None
+    let i: u64 = 0
+    let done = false
+    while i < tasks.len() && !done {
+        if tasks[i].id == id {
+            out = .Some(i)
+            done = true
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn gph_parent_of(tasks: Vec<Task>, id: str) -> Option<str> {
+    let out: Option<str> = .None
+    match gph_find_index(tasks, id) {
+        .None => .None
+        .Some(idx) => gph_opt_clone(tasks[idx].parent_id)
+    }
+}
+
+/// Would adding a child with `proposed_parent_id` create a parent hierarchy
+/// cycle? Yes when the proposed parent is already an ancestor of the child.
+pub fn gph_would_cycle_parent_chain(tasks: Vec<Task>, child_id: str, proposed_parent_id: str) -> bool {
+    if child_id == proposed_parent_id {
+        true
+    } else {
+        gph_parent_chain_reaches(tasks, proposed_parent_id, child_id)
+    }
+}
+
+/// Walk parent_id chains upward from `start_id`; true if `target_id` appears as
+/// an ancestor. Cycle-safe via a visited list.
+pub fn gph_parent_chain_reaches(tasks: Vec<Task>, start_id: str, target_id: str) -> bool {
+    let visited = Vec.new<str>()
+    let cursor = start_id.clone()
+    let result = false
+    let done = false
+    while !done {
+        if gph_member(visited, cursor) {
+            done = true
+        } else {
+            visited.push(cursor.clone())
+            match gph_parent_of(tasks, cursor) {
+                .None => { done = true }
+                .Some(pid) => {
+                    if pid == target_id {
+                        result = true
+                        done = true
+                    } else {
+                        cursor = pid
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Is this status active (work that still bears on readiness)? Pub so drift
+/// filters reuse the single definition of "active".
+pub fn gph_is_active(status: TaskStatus) -> bool {
+    match status {
+        TaskStatus.Completed => false
+        TaskStatus.Closed => false
+        TaskStatus.Open => true
+        TaskStatus.InProgress => true
+        TaskStatus.Blocked => true
+    }
+}
+
+/// Gates do not derive readiness from status: a manual gate opens only after
+/// explicit satisfaction, a timer gate once its due timestamp is reached.
+pub fn gph_gate_is_open(task: Task, now: i64) -> bool {
+    if task.kind != TaskKind.Gate {
+        true
+    } else if task.gate_satisfied {
+        true
+    } else {
+        match task.gate_due {
+            .Some(due) => due <= now
+            .None => false
+        }
+    }
+}
+
+/// A blocker is satisfied by an open gate, by a Completed task, or never for a
+/// Wisp. Closed work never satisfies a dependency.
+pub fn gph_blocker_is_satisfied(task: Task, now: i64) -> bool {
+    if task.kind == TaskKind.Gate {
+        gph_gate_is_open(task, now)
+    } else if task.kind == TaskKind.Wisp {
+        false
+    } else {
+        task.status == TaskStatus.Completed
+    }
+}
+
+pub fn gph_satisfied_ids_at(tasks: Vec<Task>, now: i64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if gph_blocker_is_satisfied(tasks[i], now) {
+            out.push(tasks[i].id.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn gph_is_deferred(task: Task, now: i64) -> bool {
+    match task.defer_until {
+        .Some(until) => until > now
+        .None => false
+    }
+}
+
+/// Context-free readiness against an explicit satisfied-id list.
+pub fn gph_is_ready(task: Task, done: Vec<str>) -> bool {
+    gph_is_ready_at(task, done, 0)
+}
+
+pub fn gph_is_ready_at(task: Task, done: Vec<str>, now: i64) -> bool {
+    if !gph_is_active(task.status) {
+        false
+    } else if !gph_gate_is_open(task, now) {
+        false
+    } else {
+        let ok = true
+        let i: u64 = 0
+        while i < task.relationships.len() && ok {
+            if gph_is_blocking_relation(task.relationships[i].relation) && !gph_member(done, task.relationships[i].target_id) {
+                ok = false
+            }
+            i += 1
+        }
+        ok
+    }
+}
+
+/// Context-aware readiness: an open gate counts as a satisfied blocker, which
+/// is how timer/manual gates wake waiters without rewriting their edges.
+pub fn gph_task_is_ready(task: Task, tasks: Vec<Task>, now: i64) -> bool {
+    let shape_ok = task.kind != TaskKind.Gate && task.kind != TaskKind.Wisp && gph_is_active(task.status) && !gph_is_deferred(task, now)
+    if !shape_ok {
+        false
+    } else {
+        let blocked = false
+        let i: u64 = 0
+        while i < task.relationships.len() && !blocked {
+            if gph_is_blocking_relation(task.relationships[i].relation) {
+                let satisfied = false
+                let j: u64 = 0
+                while j < tasks.len() && !satisfied {
+                    if tasks[j].id == task.relationships[i].target_id && gph_blocker_is_satisfied(tasks[j], now) {
+                        satisfied = true
+                    }
+                    j += 1
+                }
+                if !satisfied {
+                    blocked = true
+                }
+            }
+            i += 1
+        }
+        !blocked
+    }
+}
+
+/// True when any ancestor up the parent_id chain is deferred at `now`.
+pub fn gph_ancestor_deferred_at(tasks: Vec<Task>, task: Task, now: i64) -> bool {
+    let visited = Vec.new<str>()
+    let has_cursor = task.parent_id.is_some()
+    let cursor = match task.parent_id {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    let result = false
+    let done = false
+    while !done {
+        if !has_cursor {
+            done = true
+        } else if gph_member(visited, cursor) {
+            done = true
+        } else if gph_is_deferred_of(tasks, cursor, now) {
+            result = true
+            done = true
+        } else {
+            visited.push(cursor.clone())
+            match gph_parent_of(tasks, cursor) {
+                .Some(p) => { cursor = p }
+                .None => { done = true }
+            }
+        }
+    }
+    result
+}
+
+priv fn gph_is_deferred_of(tasks: Vec<Task>, id: str, now: i64) -> bool {
+    match gph_find_index(tasks, id) {
+        .None => false
+        .Some(idx) => gph_is_deferred(tasks[idx], now)
+    }
+}
+
+priv fn gph_pad(x: i64, width: u64) -> str {
+    let body = std.text.show(x)
+    let parts = Vec.new<str>()
+    let n = body.len()
+    let i: u64 = 0
+    while i + n < width {
+        parts.push("0")
+        i += 1
+    }
+    parts.push(body.clone())
+    std.text.join(parts, "")
+}
+
+/// Sort key encoding the ready policy: priority first (1 = highest), then
+/// oldest-first FIFO. Zero-padded so a plain lexical sort is the policy order.
+priv fn gph_sort_key(task: Task) -> str {
+    let parts = Vec.new<str>()
+    parts.push(gph_pad(task.priority + 1000000, 8))
+    parts.push(gph_pad(task.created_at + 1000000000000, 16))
+    parts.push(task.id.clone())
+    std.text.join(parts, "|")
+}
+
+/// Ready executable work at `now`, as task ids in policy order: excludes
+/// deferred tasks, gates, wisps, and tasks under a deferred ancestor.
+pub fn gph_ready_task_ids_at(tasks: Vec<Task>, now: i64) -> Vec<str> {
+    let satisfied = gph_satisfied_ids_at(tasks, now)
+    let keys = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let eligible = tasks[i].kind != TaskKind.Gate && tasks[i].kind != TaskKind.Wisp && !gph_is_deferred(tasks[i], now) && !gph_ancestor_deferred_at(tasks, tasks[i], now) && gph_is_ready_at(tasks[i], satisfied, now)
+        if eligible {
+            keys.push(gph_sort_key(tasks[i]))
+        }
+        i += 1
+    }
+    keys.sort()
+    let ids = Vec.new<str>()
+    let j: u64 = 0
+    while j < keys.len() {
+        let parts = keys[j].split("|")
+        if parts.len() > 2 {
+            ids.push(parts[2].clone())
+        }
+        j += 1
+    }
+    ids
+}
+
+pub fn gph_ready_task_ids(tasks: Vec<Task>) -> Vec<str> {
+    gph_ready_task_ids_at(tasks, 0)
+}
+
+/// Blocked work at `now`: active tasks that cannot proceed because a blocking
+/// relation is unsatisfied, or that are explicitly status-blocked.
+pub fn gph_blocked_task_ids_at(tasks: Vec<Task>, now: i64) -> Vec<str> {
+    let satisfied = gph_satisfied_ids_at(tasks, now)
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let active_blocked = gph_is_active(tasks[i].status) && (tasks[i].status == TaskStatus.Blocked || !gph_is_ready_at(tasks[i], satisfied, now))
+        let eligible = tasks[i].kind != TaskKind.Gate && tasks[i].kind != TaskKind.Wisp && active_blocked && !gph_is_deferred(tasks[i], now) && !gph_ancestor_deferred_at(tasks, tasks[i], now)
+        if eligible {
+            out.push(tasks[i].id.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Topological order of task ids: dependencies before dependents. Best effort
+/// when a cycle is present (remaining ids appended, sorted).
+pub fn gph_topological_sort(tasks: Vec<Task>) -> Vec<str> {
+    let ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        ids.push(tasks[i].id.clone())
+        i += 1
+    }
+    let edges = gph_all_edges(tasks)
+    gph_topo_step(edges, ids, Vec.new<str>())
+}
+
+priv fn gph_topo_step(edges: Vec<GphEdge>, remaining: Vec<str>, acc: Vec<str>) -> Vec<str> {
+    if remaining.is_empty() {
+        gph_copy_strs(acc)
+    } else {
+        let emitted = Vec.new<str>()
+        let i: u64 = 0
+        while i < remaining.len() {
+            let deps_ok = true
+            let j: u64 = 0
+            while j < edges.len() && deps_ok {
+                if edges[j].from == remaining[i] && !gph_member(acc, edges[j].to) {
+                    deps_ok = false
+                }
+                j += 1
+            }
+            if deps_ok {
+                emitted.push(remaining[i].clone())
+            }
+            i += 1
+        }
+        emitted.sort()
+        if emitted.is_empty() {
+            let out = gph_copy_strs(acc)
+            let rest = gph_copy_strs(remaining)
+            rest.sort()
+            let k: u64 = 0
+            while k < rest.len() {
+                out.push(rest[k].clone())
+                k += 1
+            }
+            out
+        } else {
+            let acc2 = gph_copy_strs(acc)
+            let k: u64 = 0
+            while k < emitted.len() {
+                acc2.push(emitted[k].clone())
+                k += 1
+            }
+            let next = Vec.new<str>()
+            let m: u64 = 0
+            while m < remaining.len() {
+                if !gph_member(emitted, remaining[m]) {
+                    next.push(remaining[m].clone())
+                }
+                m += 1
+            }
+            gph_topo_step(edges, next, acc2)
+        }
+    }
+}
+
+/// Explain readiness from the same predicates `gph_ready_task_ids_at` uses.
+pub fn gph_readiness_explanation(task: Task, tasks: Vec<Task>, now: i64) -> GphExplanation {
+    let active = gph_is_active(task.status)
+    let executable = task.kind != TaskKind.Gate && task.kind != TaskKind.Wisp
+    let deferred = gph_is_deferred(task, now)
+    let gate_open = gph_gate_is_open(task, now)
+    let blockers = Vec.new<GphBlocker>()
+    let i: u64 = 0
+    while i < task.relationships.len() {
+        if gph_is_blocking_relation(task.relationships[i].relation) {
+            let present = false
+            let satisfied = false
+            let status = "missing"
+            let j: u64 = 0
+            while j < tasks.len() {
+                if tasks[j].id == task.relationships[i].target_id {
+                    present = true
+                    satisfied = gph_blocker_is_satisfied(tasks[j], now)
+                    status = task_status_name(tasks[j].status)
+                }
+                j += 1
+            }
+            blockers.push(GphBlocker {
+                target_id: task.relationships[i].target_id.clone()
+                relation: relation_type_name(task.relationships[i].relation)
+                present: present
+                satisfied: satisfied
+                status: status
+            })
+        }
+        i += 1
+    }
+    let blockers_clear = true
+    let k: u64 = 0
+    while k < blockers.len() {
+        if !blockers[k].satisfied {
+            blockers_clear = false
+        }
+        k += 1
+    }
+    let ready = executable && active && !deferred && blockers_clear
+    GphExplanation {
+        task_id: task.id.clone()
+        ready: ready
+        active: active
+        executable: executable
+        status: task_status_name(task.status)
+        deferred: deferred
+        defer_until: gph_opt_i64_copy(task.defer_until)
+        gate_open: gate_open
+        gate_satisfied: task.gate_satisfied
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        claimable: ready && task.assignee.is_none()
+        blockers: blockers
+    }
+}
+
+// ─── Ported from bankai/src/bankai/relations.gleam ────────────────────────
+//
+// Typed relationship edges, CLI query parsing, and bounded traversal.
+//
+// DELIBERATE DEVIATIONS from the Gleam source:
+//   1. No `json.Json` builders: `graph_json` / `traversal_json` /
+//      `integrity_json` emitted untyped JSON objects over `Task` values. Here
+//      the values themselves are the data (`RelEdge`, `GphBlocker`), and
+//      rendering belongs to whatever codec module owns the wire format.
+//   2. `rel_add_typed` / `rel_remove` update `relationships` and `updated_at`
+//      but leave `content_hash` untouched: recomputing it needs the canonical
+//      task byte encoding, which lives in the (not yet ported) codec module.
+//      Inventing a second encoding authority here would fork the identity.
+//   3. `rel_traverse` sorts its result by edge key instead of returning
+//      Gleam's discovery order, so the same graph always answers identically.
+
+@derive(Copy, Eq)
+pub enum RelDirection {
+    Outgoing
+    Incoming
+    Both
+}
+
+pub struct RelQuery {
+    pub direction: RelDirection
+    pub relation: Option<RelationType>
+    pub depth: i64
+}
+
+@derive(Eq)
+pub struct RelEdge {
+    pub from: str
+    pub to: str
+    pub relation: RelationType
+}
+
+pub fn rel_from_string(value: str) -> Option<RelationType> {
+    if value == "blocks" {
+        .Some(RelationType.Blocks)
+    } else if value == "relates_to" {
+        .Some(RelationType.RelatesTo)
+    } else if value == "duplicates" {
+        .Some(RelationType.Duplicates)
+    } else if value == "supersedes" {
+        .Some(RelationType.Supersedes)
+    } else if value == "replies_to" {
+        .Some(RelationType.RepliesTo)
+    } else if value == "parent_child" {
+        .Some(RelationType.ParentChild)
+    } else if value == "waits_for" {
+        .Some(RelationType.WaitsFor)
+    } else if value == "discovered_from" {
+        .Some(RelationType.DiscoveredFrom)
+    } else if value == "tracks" {
+        .Some(RelationType.Tracks)
+    } else if value == "caused_by" {
+        .Some(RelationType.CausedBy)
+    } else if value == "validates" {
+        .Some(RelationType.Validates)
+    } else if value == "conditional_blocks" {
+        .Some(RelationType.ConditionalBlocks)
+    } else {
+        .None
+    }
+}
+
+priv fn rel_parse_direction(value: str) -> Result<RelDirection, str> {
+    if value == "outgoing" {
+        .Ok(RelDirection.Outgoing)
+    } else if value == "incoming" {
+        .Ok(RelDirection.Incoming)
+    } else if value == "both" {
+        .Ok(RelDirection.Both)
+    } else {
+        .Err("invalid direction: ${value}")
+    }
+}
+
+priv fn rel_integer_shape(text: str) -> bool {
+    let start: u64 = 0
+    if text.starts_with("-") {
+        start = 1
+    }
+    if text.len() <= start {
+        return false
+    }
+    let ok = true
+    let i: u64 = start
+    while i < text.len() && ok {
+        let c = text.byte(i)
+        if c < 48 || c > 57 {
+            ok = false
+        }
+        i += 1
+    }
+    ok
+}
+
+priv fn rel_digits_i64(text: str) -> i64 {
+    let acc: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48).to_i64()
+        }
+        i += 1
+    }
+    acc
+}
+
+/// Parse the relationship-query flags: `--direction`, `--type`, `--depth`.
+pub fn rel_query(args: Vec<str>) -> Result<RelQuery, str> {
+    let direction = RelDirection.Outgoing
+    let relation: Option<RelationType> = .None
+    let depth: i64 = 1
+    let err: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() && err.is_none() {
+        let arg = args[i].clone()
+        if arg == "--direction" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --direction")
+            } else {
+                match rel_parse_direction(args[i + 1].clone()) {
+                    .Ok(d) => { direction = d }
+                    .Err(e) => { err = .Some(e) }
+                }
+                i += 1
+            }
+        } else if arg == "--type" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --type")
+            } else {
+                match rel_from_string(args[i + 1].clone()) {
+                    .Some(r) => { relation = .Some(r) }
+                    .None => { err = .Some("invalid relation type: ${args[i + 1].clone()}") }
+                }
+                i += 1
+            }
+        } else if arg == "--depth" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --depth")
+            } else {
+                let text = args[i + 1].clone()
+                if !rel_integer_shape(text.clone()) {
+                    err = .Some("depth must be an integer")
+                } else if text.starts_with("-") {
+                    err = .Some("depth must be non-negative")
+                } else {
+                    depth = rel_digits_i64(text.clone())
+                }
+                i += 1
+            }
+        } else {
+            err = .Some("unknown relation option: ${arg}")
+        }
+        i += 1
+    }
+    match err {
+        .Some(e) => .Err(e)
+        .None => .Ok(RelQuery { direction: direction, relation: relation, depth: depth })
+    }
+}
+
+pub fn rel_edge_key(edge: RelEdge) -> str {
+    "${edge.from}|${edge.to}|${relation_type_name(edge.relation)}"
+}
+
+/// Deterministic ordering for edges (from, to, relation).
+priv fn rel_sort_edges(edges: Vec<RelEdge>) -> Vec<RelEdge> {
+    let keys = Vec.new<str>()
+    let i: u64 = 0
+    while i < edges.len() {
+        keys.push(rel_edge_key(RelEdge {
+        from: edges[i].from.clone()
+        to: edges[i].to.clone()
+        relation: edges[i].relation.clone()
+    }))
+        i += 1
+    }
+    let used = Vec.filled<bool>(edges.len(), false)
+    let out = Vec.new<RelEdge>()
+    let n: u64 = 0
+    while n < edges.len() {
+        let best: u64 = 0
+        let best_key = ""
+        let picked = false
+        let j: u64 = 0
+        while j < edges.len() {
+            if !used[j] {
+                if !picked || keys[j] < best_key {
+                    best = j
+                    best_key = keys[j].clone()
+                    picked = true
+                }
+            }
+            j += 1
+        }
+        used[best] = true
+        out.push(RelEdge {
+            from: edges[best].from.clone()
+            to: edges[best].to.clone()
+            relation: edges[best].relation.clone()
+        })
+        n += 1
+    }
+    out
+}
+
+/// Add a typed relationship unless the identical edge is already present.
+pub fn rel_add_typed(task: Task, target_id: str, relation: RelationType, now: i64) -> Task {
+    let relationships = gph_copy_relationships(task.relationships)
+    let found = false
+    let i: u64 = 0
+    while i < relationships.len() && !found {
+        if relationships[i].target_id == target_id && relationships[i].relation == relation {
+            found = true
+        }
+        i += 1
+    }
+    if found {
+        task
+    } else {
+        relationships.push(Relationship { target_id: target_id.clone(), relation: relation.clone() })
+        rel_with_relationships(task, relationships, now)
+    }
+}
+
+priv fn gph_copy_relationships(rels: Vec<Relationship>) -> Vec<Relationship> {
+    let out = Vec.new<Relationship>()
+    let i: u64 = 0
+    while i < rels.len() {
+        out.push(Relationship {
+            target_id: rels[i].target_id.clone()
+            relation: rels[i].relation.clone()
+        })
+        i += 1
+    }
+    out
+}
+
+/// Rebuild a task with new relationships and `updated_at`, preserving every
+/// other field (including `content_hash` — see the deviation note above).
+priv fn rel_with_relationships(task: Task, relationships: Vec<Relationship>, now: i64) -> Task {
+    Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task.status.clone()
+        assignee: gph_opt_clone(task.assignee)
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: relationships.clone()
+        labels: gph_copy_strs(task.labels)
+        content_hash: task.content_hash
+        parent_id: gph_opt_clone(task.parent_id)
+        kind: task.kind.clone()
+        defer_until: gph_opt_i64_copy(task.defer_until)
+        closure_reason: gph_opt_clone(task.closure_reason)
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: gph_opt_i64_copy(task.claim_lease_expires_at)
+    }
+}
+
+/// Add a relationship, refusing when a blocking relation would close a cycle.
+/// `all_edges` is the caller's current dependency edge list.
+pub fn rel_add(task: Task, target_id: str, relation: RelationType, all_edges: Vec<GphEdge>, now: i64) -> Result<Task, str> {
+    if gph_is_blocking_relation(relation) {
+        let cyclic = false
+        let i: u64 = 0
+        while i < all_edges.len() && !cyclic {
+            if all_edges[i].from == target_id && all_edges[i].to == task.id {
+                cyclic = true
+            }
+            i += 1
+        }
+        if cyclic {
+            .Err("adding relation creates a dependency cycle")
+        } else {
+            .Ok(rel_add_typed(task, target_id, relation, now))
+        }
+    } else {
+        .Ok(rel_add_typed(task, target_id, relation, now))
+    }
+}
+
+/// Remove a typed relationship. No-op when the edge is absent.
+pub fn rel_remove(task: Task, target_id: str, relation: RelationType, now: i64) -> Task {
+    let kept = Vec.new<Relationship>()
+    let i: u64 = 0
+    while i < task.relationships.len() {
+        if !(task.relationships[i].target_id == target_id && task.relationships[i].relation == relation) {
+            kept.push(Relationship {
+                target_id: task.relationships[i].target_id.clone()
+                relation: task.relationships[i].relation.clone()
+            })
+        }
+        i += 1
+    }
+    if kept.len() == task.relationships.len() {
+        task
+    } else {
+        rel_with_relationships(task, kept, now)
+    }
+}
+
+/// Every edge across the task set, optionally filtered to one relation type.
+pub fn rel_edges(tasks: Vec<Task>, relation: Option<RelationType>) -> Vec<RelEdge> {
+    let out = Vec.new<RelEdge>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        let j: u64 = 0
+        while j < tasks[i].relationships.len() {
+            let wanted = match relation {
+                .None => true
+                .Some(r) => tasks[i].relationships[j].relation == r
+            }
+            if wanted {
+                out.push(RelEdge {
+                    from: tasks[i].id.clone()
+                    to: tasks[i].relationships[j].target_id.clone()
+                    relation: tasks[i].relationships[j].relation.clone()
+                })
+            }
+            j += 1
+        }
+        i += 1
+    }
+    rel_sort_edges(out)
+}
+
+/// Bounded traversal from `start`. Depth 1 returns the immediate neighbors'
+/// edges; depth 0 returns nothing. Result is sorted by edge key.
+pub fn rel_traverse(tasks: Vec<Task>, start: str, query: RelQuery) -> Vec<RelEdge> {
+    let graph = rel_edges(tasks, query.relation)
+    let nodes = Vec.new<str>()
+    let levels = Vec.new<i64>()
+    nodes.push(start.clone())
+    levels.push(0)
+    let seen = Vec.new<str>()
+    let found = Vec.new<RelEdge>()
+    let cursor: u64 = 0
+    while cursor < nodes.len() {
+        let node = nodes[cursor].clone()
+        let level = levels[cursor]
+        cursor += 1
+        if level < query.depth && !gph_member(seen, node) {
+            seen.push(node.clone())
+            let i: u64 = 0
+            while i < graph.len() {
+                let incident = match query.direction {
+                    RelDirection.Outgoing => graph[i].from == node
+                    RelDirection.Incoming => graph[i].to == node
+                    RelDirection.Both => graph[i].from == node || graph[i].to == node
+                }
+                if incident {
+                    let edge = RelEdge {
+                        from: graph[i].from.clone()
+                        to: graph[i].to.clone()
+                        relation: graph[i].relation.clone()
+                    }
+                    if !found.contains(edge.clone()) {
+                        found.push(edge)
+                    }
+                    let nxt = if graph[i].from == node { graph[i].to.clone() } else { graph[i].from.clone() }
+                    if !seen.contains(nxt.clone()) && !nodes.contains(nxt.clone()) {
+                        nodes.push(nxt.clone())
+                        levels.push(level + 1)
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    rel_sort_edges(found)
+}
+
+/// Edges whose target id is absent from the task set.
+pub fn rel_missing_targets(tasks: Vec<Task>) -> Vec<RelEdge> {
+    let all = rel_edges(tasks, .None)
+    let out = Vec.new<RelEdge>()
+    let i: u64 = 0
+    while i < all.len() {
+        let present = false
+        let j: u64 = 0
+        while j < tasks.len() && !present {
+            if tasks[j].id == all[i].to {
+                present = true
+            }
+            j += 1
+        }
+        if !present {
+            out.push(RelEdge {
+                from: all[i].from.clone()
+                to: all[i].to.clone()
+                relation: all[i].relation.clone()
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Edges that appear more than once in the same task set.
+pub fn rel_duplicate_edges(tasks: Vec<Task>) -> Vec<RelEdge> {
+    let all = rel_edges(tasks, .None)
+    let out = Vec.new<RelEdge>()
+    let i: u64 = 0
+    while i < all.len() {
+        let count: u64 = 0
+        let j: u64 = 0
+        while j < all.len() {
+            if all[j] == all[i] {
+                count += 1
+            }
+            j += 1
+        }
+        if count > 1 && !out.contains(all[i].clone()) {
+            out.push(all[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+// ─── Ported from bankai/src/bankai/version_graph.gleam ────────────────────
+//
+// Causal ancestry over content-addressed task versions. A version hash
+// identifies content, never a position in history: two rigs that both advance
+// from hash H produce two different children of H, and only the parent links
+// distinguish "the peer is ahead" from "we both moved". This module is the pure
+// classifier over those links.
+//
+// DELIBERATE DEVIATIONS from the Gleam source:
+//   1. `vg_ancestors` returns a lexically sorted list, so callers get a
+//      reproducible answer instead of Gleam's unordered set enumeration.
+//   2. `Ancestry` is a `Vec<VgLink>` (labelled fields) rather than
+//      `List(#(String, List(String)))`.
+//   3. `vg_merge_base` picks a single base only: criss-cross histories honestly
+//      report `.None` instead of synthesising a virtual base.
+
+pub struct VgLink {
+    pub child: str
+    pub parents: Vec<str>
+}
+
+pub struct VgGraph {
+    pub parents: Map<str, Vec<str>>
+}
+
+@derive(Eq)
+pub enum VgSyncClass {
+    Identical
+    FastForward
+    Stale
+    Divergent
+}
+
+pub fn vg_empty() -> VgGraph {
+    VgGraph { parents: Map.new<str, Vec<str>>() }
+}
+
+/// Build a graph from ancestry rows. Duplicate child rows union their parents,
+/// so two peers that each know one parent of the same child keep both.
+pub fn vg_graph(links: Vec<VgLink>) -> VgGraph {
+    let acc = Map.new<str, Vec<str>>()
+    let i: u64 = 0
+    while i < links.len() {
+        let child = links[i].child.clone()
+        let existing = match acc.lookup(child.clone()) {
+            .Some(vs) => gph_copy_strs(vs)
+            .None => Vec.new<str>()
+        }
+        let j: u64 = 0
+        while j < links[i].parents.len() {
+            let parent = links[i].parents[j].clone()
+            if !existing.contains(parent.clone()) {
+                existing.push(parent)
+            }
+            j += 1
+        }
+        acc.insert(child, existing)
+        i += 1
+    }
+    VgGraph { parents: acc }
+}
+
+pub fn vg_parents_of(graph: VgGraph, hash: str) -> Vec<str> {
+    match graph.parents.lookup(hash) {
+        .Some(vs) => gph_copy_strs(vs)
+        .None => Vec.new<str>()
+    }
+}
+
+/// Every ancestor of `hash`, sorted. Cycle-safe: a malformed ancestry row can
+/// never loop, it just stops contributing.
+pub fn vg_ancestors(graph: VgGraph, hash: str) -> Vec<str> {
+    let frontier = Vec.new<str>()
+    frontier.push(hash.clone())
+    let seen = Vec.new<str>()
+    let cursor: u64 = 0
+    while cursor < frontier.len() {
+        let h = frontier[cursor].clone()
+        cursor += 1
+        if !seen.contains(h.clone()) {
+            seen.push(h.clone())
+            let parents = vg_parents_of(graph, h.clone())
+            let i: u64 = 0
+            while i < parents.len() {
+                if !seen.contains(parents[i].clone()) {
+                    frontier.push(parents[i].clone())
+                }
+                i += 1
+            }
+        }
+    }
+    let out = Vec.new<str>()
+    let j: u64 = 0
+    while j < seen.len() {
+        if seen[j] != hash {
+            out.push(seen[j].clone())
+        }
+        j += 1
+    }
+    out.sort()
+    out
+}
+
+/// The merge base of two divergent heads: the common ancestor that no other
+/// common ancestor descends from. A clean fork has exactly one; criss-cross
+/// histories have several (`.None` — no single fork point is derivable) and
+/// unrelated heads have none.
+pub fn vg_merge_base(graph: VgGraph, a: str, b: str) -> Option<str> {
+    let anc_a = vg_ancestors(graph, a)
+    let anc_b = vg_ancestors(graph, b)
+    let common = Vec.new<str>()
+    let i: u64 = 0
+    while i < anc_a.len() {
+        if anc_b.contains(anc_a[i].clone()) {
+            common.push(anc_a[i].clone())
+        }
+        i += 1
+    }
+    let bases = Vec.new<str>()
+    let j: u64 = 0
+    while j < common.len() {
+        let candidate = common[j].clone()
+        let descended_from = false
+        let k: u64 = 0
+        while k < common.len() && !descended_from {
+            let other = common[k].clone()
+            if other != candidate && vg_ancestors(graph, other).contains(candidate.clone()) {
+                descended_from = true
+            }
+            k += 1
+        }
+        if !descended_from {
+            bases.push(candidate)
+        }
+        j += 1
+    }
+    if bases.len() == 1 {
+        .Some(bases[0].clone())
+    } else {
+        .None
+    }
+}
+
+/// Classify a remote head against the local head of the same task.
+pub fn vg_classify(graph: VgGraph, local: str, remote: str) -> VgSyncClass {
+    if local == remote {
+        VgSyncClass.Identical
+    } else if vg_ancestors(graph, remote.clone()).contains(local.clone()) {
+        VgSyncClass.FastForward
+    } else if vg_ancestors(graph, local.clone()).contains(remote.clone()) {
+        VgSyncClass.Stale
+    } else {
+        VgSyncClass.Divergent
+    }
+}
+
+/// Stable wording for CLI and error surfaces.
+pub fn vg_describe(class: VgSyncClass) -> str {
+    match class {
+        VgSyncClass.Identical => "identical"
+        VgSyncClass.FastForward => "fast-forward"
+        VgSyncClass.Stale => "stale"
+        VgSyncClass.Divergent => "divergent"
+    }
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────
+
+priv fn gph_test_task(id: str, status: TaskStatus, kind: TaskKind, priority: i64, created_at: i64) -> Task {
+    Task {
+        id: id.clone()
+        title: "task ${id}"
+        description: ""
+        status: status.clone()
+        assignee: .None
+        priority: priority
+        created_at: created_at
+        updated_at: created_at
+        relationships: []
+        labels: []
+        content_hash: bloodunison.hash_str(id)
+        parent_id: .None
+        kind: kind.clone()
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    }
+}
+
+priv fn gph_variant(t: Task, relationships: Vec<Relationship>, parent_id: Option<str>, defer_until: Option<i64>) -> Task {
+    Task {
+        id: t.id.clone()
+        title: t.title.clone()
+        description: t.description.clone()
+        status: t.status.clone()
+        assignee: gph_opt_clone(t.assignee)
+        priority: t.priority
+        created_at: t.created_at
+        updated_at: t.updated_at
+        relationships: relationships.clone()
+        labels: gph_copy_strs(t.labels)
+        content_hash: t.content_hash
+        parent_id: parent_id.clone()
+        kind: t.kind.clone()
+        defer_until: defer_until.clone()
+        closure_reason: gph_opt_clone(t.closure_reason)
+        gate_due: gph_opt_i64_copy(t.gate_due)
+        gate_satisfied: t.gate_satisfied
+        claim_lease_expires_at: gph_opt_i64_copy(t.claim_lease_expires_at)
+    }
+}
+
+priv fn gph_one_rel(target_id: str, relation: RelationType) -> Vec<Relationship> {
+    let rels = Vec.new<Relationship>()
+    rels.push(Relationship { target_id: target_id.clone(), relation: relation.clone() })
+    rels
+}
+
+priv fn gph_unused_guard() -> bool {
+    true
+}
+
+test "gph: blocking relations are exactly blocks/waits_for/conditional_blocks" {
+    assert gph_is_blocking_relation(RelationType.Blocks)
+    assert gph_is_blocking_relation(RelationType.WaitsFor)
+    assert gph_is_blocking_relation(RelationType.ConditionalBlocks)
+    assert !gph_is_blocking_relation(RelationType.ParentChild)
+    assert !gph_is_blocking_relation(RelationType.RelatesTo)
+    assert !gph_is_blocking_relation(RelationType.Validates)
+    assert gph_is_active(TaskStatus.Open)
+    assert !gph_is_active(TaskStatus.Completed)
+    assert !gph_is_active(TaskStatus.Closed)
+}
+
+test "gph: ready order is priority first, then oldest-first" {
+    let a = gph_test_task("a", TaskStatus.Open, TaskKind.DefaultTask, 2, 10)
+    let b = gph_test_task("b", TaskStatus.Open, TaskKind.DefaultTask, 1, 50)
+    let c = gph_test_task("c", TaskStatus.Open, TaskKind.DefaultTask, 2, 20)
+    let tasks = Vec.new<Task>()
+    tasks.push(a)
+    tasks.push(b)
+    tasks.push(c)
+    let ids = gph_ready_task_ids(tasks)
+    assert ids.len() == 3
+    assert ids[0] == "b"
+    assert ids[1] == "a"
+    assert ids[2] == "c"
+}
+
+test "gph: dependency blocks readiness and edges are cycle-checked" {
+    let dep = gph_test_task("dep", TaskStatus.Open, TaskKind.DefaultTask, 1, 1)
+    let blocked = gph_variant(gph_test_task("blk", TaskStatus.Open, TaskKind.DefaultTask, 1, 2), gph_one_rel("dep", RelationType.Blocks), .None, .None)
+    let tasks = Vec.new<Task>()
+    tasks.push(dep.clone())
+    tasks.push(blocked.clone())
+    let ready = gph_ready_task_ids(gph_clone_tasks(tasks))
+    assert ready.len() == 1
+    assert ready[0] == "dep"
+    // Once the dependency completes, the dependent becomes ready.
+    let done = gph_test_task("dep", TaskStatus.Completed, TaskKind.DefaultTask, 1, 1)
+    let pair = Vec.new<Task>()
+    pair.push(done)
+    pair.push(blocked)
+    let ready2 = gph_ready_task_ids(pair)
+    assert ready2.len() == 1
+    assert ready2[0] == "blk"
+}
+
+priv fn gph_clone_tasks(tasks: Vec<Task>) -> Vec<Task> {
+    let out = Vec.new<Task>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        out.push(gph_variant(tasks[i], gph_copy_relationships(tasks[i].relationships), gph_opt_clone(tasks[i].parent_id), gph_opt_i64_copy(tasks[i].defer_until)))
+        i += 1
+    }
+    out
+}
+
+test "gph: cycle detection and would_cycle close the loop" {
+    let a = gph_variant(gph_test_task("a", TaskStatus.Open, TaskKind.DefaultTask, 1, 1), gph_one_rel("b", RelationType.Blocks), .None, .None)
+    let b = gph_variant(gph_test_task("b", TaskStatus.Open, TaskKind.DefaultTask, 1, 2), gph_one_rel("a", RelationType.Blocks), .None, .None)
+    let tasks = Vec.new<Task>()
+    tasks.push(a)
+    tasks.push(b)
+    let cycles = gph_cycle_edges(gph_clone_tasks(tasks))
+    assert cycles.len() == 2
+    let chain = Vec.new<GphEdge>()
+    chain.push(GphEdge { from: "b", to: "a" })
+    assert gph_would_cycle(chain, "a", "a")
+    assert gph_would_cycle(chain, "a", "b")
+    assert !gph_would_cycle(chain, "a", "c")
+}
+
+test "gph: parent chain refuses hierarchy cycles" {
+    let child = gph_variant(gph_test_task("child", TaskStatus.Open, TaskKind.DefaultTask, 1, 1), [], .Some("parent"), .None)
+    let parent = gph_variant(gph_test_task("parent", TaskStatus.Open, TaskKind.DefaultTask, 1, 2), [], .None, .None)
+    let tasks = Vec.new<Task>()
+    tasks.push(child)
+    tasks.push(parent)
+    assert gph_would_cycle_parent_chain(gph_clone_tasks(tasks), "child", "child")
+    // child -> parent already exists, so making child the parent of parent cycles.
+    assert gph_would_cycle_parent_chain(gph_clone_tasks(tasks), "parent", "child")
+    // Re-asserting child -> parent is the existing edge, not a cycle.
+    assert !gph_would_cycle_parent_chain(gph_clone_tasks(tasks), "child", "parent")
+}
+
+test "gph: gate opens on its due timer and never appears as ready work" {
+    let gate = gph_test_task("gate", TaskStatus.Open, TaskKind.Gate, 1, 1)
+    let timed = Task {
+        id: gate.id.clone()
+        title: gate.title.clone()
+        description: gate.description.clone()
+        status: gate.status
+        assignee: .None
+        priority: gate.priority
+        created_at: gate.created_at
+        updated_at: gate.updated_at
+        relationships: []
+        labels: []
+        content_hash: gate.content_hash
+        parent_id: .None
+        kind: TaskKind.Gate
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .Some(100)
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    }
+    assert !gph_gate_is_open(timed.clone(), 99)
+    assert gph_gate_is_open(timed.clone(), 100)
+    let waiter = gph_variant(gph_test_task("waiter", TaskStatus.Open, TaskKind.DefaultTask, 1, 2), gph_one_rel("gate", RelationType.WaitsFor), .None, .None)
+    let tasks = Vec.new<Task>()
+    tasks.push(timed.clone())
+    tasks.push(waiter.clone())
+    let ready_before = gph_ready_task_ids_at(gph_clone_tasks(tasks), 50)
+    assert ready_before.len() == 0
+    let ready_after = gph_ready_task_ids_at(gph_clone_tasks(tasks), 100)
+    assert ready_after.len() == 1
+    assert ready_after[0] == "waiter"
+}
+
+test "gph: a deferred parent hides its whole subtree" {
+    let parent = gph_variant(gph_test_task("p", TaskStatus.Open, TaskKind.Epic, 1, 1), [], .None, .Some(100))
+    let child = gph_variant(gph_test_task("c", TaskStatus.Open, TaskKind.DefaultTask, 1, 2), [], .Some("p"), .None)
+    let tasks = Vec.new<Task>()
+    tasks.push(parent)
+    tasks.push(child)
+    let early = gph_ready_task_ids_at(gph_clone_tasks(tasks), 0)
+    assert early.len() == 0
+    let late = gph_ready_task_ids_at(gph_clone_tasks(tasks), 200)
+    assert late.len() == 2
+}
+
+test "gph: topological sort emits dependencies first" {
+    let b = gph_test_task("b", TaskStatus.Open, TaskKind.DefaultTask, 1, 1)
+    let a = gph_variant(gph_test_task("a", TaskStatus.Open, TaskKind.DefaultTask, 1, 2), gph_one_rel("b", RelationType.Blocks), .None, .None)
+    let tasks = Vec.new<Task>()
+    tasks.push(a)
+    tasks.push(b)
+    let order = gph_topological_sort(gph_clone_tasks(tasks))
+    assert order.len() == 2
+    assert order[0] == "b"
+    assert order[1] == "a"
+}
+
+test "gph: readiness explanation reports blockers and claimability" {
+    let a = gph_variant(gph_test_task("a", TaskStatus.Open, TaskKind.DefaultTask, 1, 1), gph_one_rel("ghost", RelationType.Blocks), .None, .None)
+    let tasks = Vec.new<Task>()
+    tasks.push(a.clone())
+    let ex = gph_readiness_explanation(a, gph_clone_tasks(tasks), 0)
+    assert !ex.ready
+    assert ex.active
+    assert ex.executable
+    assert !ex.deferred
+    assert ex.blockers.len() == 1
+    assert !ex.blockers[0].present
+    assert !ex.blockers[0].satisfied
+    assert ex.blockers[0].status == "missing"
+    assert ex.blockers[0].relation == "blocks"
+    assert !ex.claimable
+}
+
+test "rel: add refuses a cycle, remove clears the edge" {
+    let edges = Vec.new<GphEdge>()
+    edges.push(GphEdge { from: "b", to: "a" })
+    let a = gph_test_task("a", TaskStatus.Open, TaskKind.DefaultTask, 1, 1)
+    match rel_add(a.clone(), "b", RelationType.Blocks, gph_clone_edges(edges), 50) {
+        .Ok(_) => { assert false }
+        .Err(msg) => { assert msg == "adding relation creates a dependency cycle" }
+    }
+    match rel_add(a.clone(), "b", RelationType.RelatesTo, gph_clone_edges(edges), 50) {
+        .Ok(t) => {
+            assert t.relationships.len() == 1
+            assert t.updated_at == 50
+            // Adding the same typed edge twice is a no-op.
+            let again = rel_add_typed(t.clone(), "b", RelationType.RelatesTo, 99)
+            assert again.relationships.len() == 1
+            assert again.updated_at == 50
+            let dropped = rel_remove(t.clone(), "b", RelationType.RelatesTo, 60)
+            assert dropped.relationships.len() == 0
+            assert dropped.updated_at == 60
+        }
+        .Err(_) => { assert false }
+    }
+}
+
+priv fn gph_clone_edges(edges: Vec<GphEdge>) -> Vec<GphEdge> {
+    let out = Vec.new<GphEdge>()
+    let i: u64 = 0
+    while i < edges.len() {
+        out.push(GphEdge { from: edges[i].from.clone(), to: edges[i].to.clone() })
+        i += 1
+    }
+    out
+}
+
+test "rel: query flag parsing rejects junk" {
+    let args = Vec.new<str>()
+    args.push("--direction")
+    args.push("both")
+    args.push("--type")
+    args.push("blocks")
+    args.push("--depth")
+    args.push("2")
+    match rel_query(args) {
+        .Ok(q) => {
+            assert q.direction == RelDirection.Both
+            assert q.depth == 2
+            match q.relation {
+                .Some(r) => { assert r == RelationType.Blocks }
+                .None => { assert false }
+            }
+        }
+        .Err(_) => { assert false }
+    }
+    let bad = Vec.new<str>()
+    bad.push("--nope")
+    match rel_query(bad) {
+        .Ok(_) => { assert false }
+        .Err(msg) => { assert msg == "unknown relation option: --nope" }
+    }
+    let bad_depth = Vec.new<str>()
+    bad_depth.push("--depth")
+    bad_depth.push("-3")
+    match rel_query(bad_depth) {
+        .Ok(_) => { assert false }
+        .Err(msg) => { assert msg == "depth must be non-negative" }
+    }
+}
+
+test "rel: edges, traversal and integrity observations" {
+    let a = gph_variant(gph_test_task("a", TaskStatus.Open, TaskKind.DefaultTask, 1, 1), gph_one_rel("b", RelationType.Blocks), .None, .None)
+    let b = gph_variant(gph_test_task("b", TaskStatus.Open, TaskKind.DefaultTask, 1, 2), gph_one_rel("c", RelationType.RelatesTo), .None, .None)
+    let c = gph_test_task("c", TaskStatus.Open, TaskKind.DefaultTask, 1, 3)
+    let tasks = Vec.new<Task>()
+    tasks.push(a)
+    tasks.push(b)
+    tasks.push(c)
+    let snap = gph_clone_tasks(tasks)
+    let all = rel_edges(snap, .None)
+    assert all.len() == 2
+    assert rel_edge_key(all[0]) == "a|b|blocks"
+    let blocking_only = rel_edges(gph_clone_tasks(tasks), .Some(RelationType.Blocks))
+    assert blocking_only.len() == 1
+    let out1 = rel_traverse(gph_clone_tasks(tasks), "a", RelQuery { direction: RelDirection.Outgoing, relation: .None, depth: 1 })
+    assert out1.len() == 1
+    assert out1[0].to == "b"
+    let out2 = rel_traverse(gph_clone_tasks(tasks), "a", RelQuery { direction: RelDirection.Outgoing, relation: .None, depth: 2 })
+    assert out2.len() == 2
+    let incoming = rel_traverse(gph_clone_tasks(tasks), "c", RelQuery { direction: RelDirection.Incoming, relation: .None, depth: 2 })
+    assert incoming.len() == 2
+    let none = rel_missing_targets(gph_clone_tasks(tasks))
+    assert none.len() == 0
+    let dupes = rel_duplicate_edges(gph_clone_tasks(tasks))
+    assert dupes.len() == 0
+}
+
+test "vg: ancestry, merge base and sync classification" {
+    let roots = Vec.new<VgLink>()
+    roots.push(VgLink { child: "root", parents: [] })
+    roots.push(VgLink { child: "leaf", parents: ["mid"] })
+    roots.push(VgLink { child: "mid", parents: ["root"] })
+    let g = vg_graph(roots)
+    assert vg_ancestors(g.clone(), "leaf").len() == 2
+    match vg_merge_base(g.clone(), "mid", "leaf") {
+        // `mid` is not its own ancestor, so the shared base is the root.
+        .Some(base) => { assert base == "root" }
+        .None => { assert false }
+    }
+    assert vg_describe(vg_classify(g.clone(), "leaf", "leaf")) == "identical"
+    assert vg_describe(vg_classify(g.clone(), "mid", "leaf")) == "fast-forward"
+    assert vg_describe(vg_classify(g.clone(), "leaf", "mid")) == "stale"
+    // A fork from the same base diverges.
+    let fork = Vec.new<VgLink>()
+    fork.push(VgLink { child: "root", parents: [] })
+    fork.push(VgLink { child: "x", parents: ["root"] })
+    fork.push(VgLink { child: "y", parents: ["root"] })
+    let fg = vg_graph(fork)
+    assert vg_describe(vg_classify(fg.clone(), "x", "y")) == "divergent"
+    match vg_merge_base(fg, "x", "y") {
+        .Some(base) => { assert base == "root" }
+        .None => { assert false }
+    }
+}
+
+test "vg: criss-cross history has no single merge base" {
+    let links = Vec.new<VgLink>()
+    links.push(VgLink { child: "root", parents: [] })
+    links.push(VgLink { child: "p1", parents: ["root"] })
+    links.push(VgLink { child: "p2", parents: ["root"] })
+    links.push(VgLink { child: "m1", parents: ["p1", "p2"] })
+    links.push(VgLink { child: "m2", parents: ["p2", "p1"] })
+    let g = vg_graph(links)
+    assert vg_ancestors(g.clone(), "m1").len() == 3
+    let base = vg_merge_base(g.clone(), "m1", "m2")
+    assert base.is_none()
+    // Duplicate child rows union their parents.
+    let dup = Vec.new<VgLink>()
+    dup.push(VgLink { child: "c", parents: ["p1"] })
+    dup.push(VgLink { child: "c", parents: ["p2"] })
+    let dg = vg_graph(dup)
+    assert vg_parents_of(dg, "c").len() == 2
+}
+
+test "gph: duplicated gph_unused_guard compiles" {
+    assert gph_unused_guard()
+}

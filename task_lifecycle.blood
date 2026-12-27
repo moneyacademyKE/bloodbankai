@@ -1,0 +1,2019 @@
+
+namespace bloodbankai
+
+// ─── Ported from bankai/src/bankai/{task_lifecycle,task_mutation,task_update,
+//     task_view,claimant,lease}.gleam ────────────────────────────────────────
+//
+// The mutation layer over a `.bdb` task store, plus the read-side view over a
+// task set. Six Gleam modules land in one file under five prefixes so the flat
+// `bloodbankai` namespace stays collision-free:
+//
+//   life_  task_lifecycle — store-facing transitions, batch, fingerprint
+//   mut_   task_mutation  — typed mutation values, wire parse, pure apply
+//   upd_   task_update    — composed field-update decision (changed? next task)
+//   view_  task_view      — filter/sort/paginate spec and JSON envelope
+//   lease_ lease           — claim expiry, plus claimant.gleam extraction
+//
+// DELIBERATE DEVIATIONS from the Gleam source:
+//   1. The store is a `bdb_Store`, not Mnesia: `life_update_one`/`life_batch`
+//      take a store handle and every write appends a BloodDB revision, so the
+//      previous head is history rather than an in-place overwrite.
+//   2. `batch` idempotency is state-based, not keyed. The `.bdb` store exposes
+//      task documents only, so there is nowhere honest to park a receipt per
+//      idempotency key. Every mutation here is a no-op once its effect holds,
+//      so a resubmitted batch writes nothing and reports `replayed: true`; the
+//      fingerprint of the encoded mutations still rides in the response.
+//   3. `life_plan` validates every mutation before any write, but the writes
+//      are separate revisions (no multi-key transaction is reachable from this
+//      module), so a failure halfway leaves earlier mutations applied. That is
+//      safe precisely because of deviation 2: resubmitting finishes the rest.
+//   4. `now: i64` is a parameter on every effectful function instead of a
+//      clock read inside, so tests are deterministic.
+//   5. `life_fingerprint` returns SHA-256 hex (`bloodunison.hash_to_hex`);
+//      bankai printed the debug form of the same hash.
+//   6. `upd_validate_priority` carries the 0-5 rule that lived in bankai's
+//      `cli/parser.gleam`, which BloodBankai has no counterpart for.
+
+// ─── lease.gleam + claimant.gleam ─────────────────────────────────────────
+
+/// Claim leases (bk-ccbf): a claim stamps an expiry so a dead agent's claim can
+/// be reclaimed instead of jamming work forever.
+pub const lease_default_ttl_seconds: i64 = 1800
+
+pub const lease_micros_per_second: i64 = 1_000_000
+
+/// Lease expiry for a claim made at `now` — bankai reads the clock in
+/// microseconds, so the multiplier is `lease_micros_per_second`.
+pub fn lease_fresh(now: i64, ttl_seconds: i64) -> Option<i64> {
+    .Some(now + ttl_seconds * lease_micros_per_second)
+}
+
+/// Parse a `--ttl` flag value, defaulting when absent or garbage.
+pub fn lease_ttl_from(value: Option<str>) -> i64 {
+    match value {
+        .Some(text) => match life_parse_i64(text) {
+            .Some(seconds) => seconds
+            .None => lease_default_ttl_seconds
+        }
+        .None => lease_default_ttl_seconds
+    }
+}
+
+/// True when a lease exists and its expiry is at or before `now`.
+pub fn lease_is_expired(lease: Option<i64>, now: i64) -> bool {
+    match lease {
+        .Some(expires_at) => expires_at <= now
+        .None => false
+    }
+}
+
+/// `["alice", ...] -> "alice"`, `["--repo", "."] -> "agent"`, `[] -> "agent"`.
+/// A flag is never mistaken for a name (bk-616f).
+pub fn lease_claimant_parse(args: Vec<str>) -> str {
+    if args.len() == 0 {
+        "agent"
+    } else if args[0].starts_with("--") {
+        "agent"
+    } else {
+        args[0].clone()
+    }
+}
+
+// ─── signed base-10 integers (shared by every flag parser here) ───────────
+
+/// Byte-shape check for a signed base-10 integer — the same rule `graph.blood`
+/// uses for `--depth`, so every flag parser in the package accepts one dialect.
+priv fn life_int_shape(text: str) -> bool {
+    let start: u64 = 0
+    if text.starts_with("-") {
+        start = 1
+    }
+    if text.len() <= start {
+        return false
+    }
+    let ok = true
+    let i: u64 = start
+    while i < text.len() && ok {
+        let c = text.byte(i)
+        if c < 48 || c > 57 {
+            ok = false
+        }
+        i += 1
+    }
+    ok
+}
+
+priv fn life_int_digits(text: str) -> i64 {
+    let acc: i64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 48 && c <= 57 {
+            acc = acc * 10 + (c - 48).to_i64()
+        }
+        i += 1
+    }
+    acc
+}
+
+/// Parse a signed base-10 integer, or `.None` when the text is not one.
+pub fn life_parse_i64(text: str) -> Option<i64> {
+    if !life_int_shape(text) {
+        .None
+    } else if text.starts_with("-") {
+        .Some(-life_int_digits(text))
+    } else {
+        .Some(life_int_digits(text))
+    }
+}
+
+// ─── task_mutation.gleam: the mutation value ──────────────────────────────
+
+@derive(Eq)
+pub enum mut_Kind {
+    Release
+    Reopen
+    Undefer
+    RemoveLabel
+    SetStatus
+    SetPriority
+}
+
+/// One typed mutation. Bankai's `Mutation` is an enum with a per-variant
+/// payload; here the payload rides in named optional fields, so `mut_id` is a
+/// field read and every caller sees the same shape.
+@derive(Eq)
+pub struct mut_Mutation {
+    pub kind: mut_Kind
+    pub id: str
+    pub label: Option<str>
+    pub status: Option<TaskStatus>
+    pub priority: Option<i64>
+}
+
+pub fn mut_release(id: str) -> mut_Mutation {
+    mut_Mutation {
+        kind: mut_Kind.Release
+        id: id.clone()
+        label: .None
+        status: .None
+        priority: .None
+    }
+}
+
+pub fn mut_reopen(id: str) -> mut_Mutation {
+    mut_Mutation {
+        kind: mut_Kind.Reopen
+        id: id.clone()
+        label: .None
+        status: .None
+        priority: .None
+    }
+}
+
+pub fn mut_undefer(id: str) -> mut_Mutation {
+    mut_Mutation {
+        kind: mut_Kind.Undefer
+        id: id.clone()
+        label: .None
+        status: .None
+        priority: .None
+    }
+}
+
+pub fn mut_remove_label(id: str, label: str) -> mut_Mutation {
+    mut_Mutation {
+        kind: mut_Kind.RemoveLabel
+        id: id.clone()
+        label: .Some(label.clone())
+        status: .None
+        priority: .None
+    }
+}
+
+pub fn mut_set_status(id: str, status: TaskStatus) -> mut_Mutation {
+    mut_Mutation {
+        kind: mut_Kind.SetStatus
+        id: id.clone()
+        label: .None
+        status: .Some(status.clone())
+        priority: .None
+    }
+}
+
+pub fn mut_set_priority(id: str, priority: i64) -> mut_Mutation {
+    mut_Mutation {
+        kind: mut_Kind.SetPriority
+        id: id.clone()
+        label: .None
+        status: .None
+        priority: .Some(priority)
+    }
+}
+
+/// Compact wire format: `release:<id>`, `reopen:<id>`, `undefer:<id>`,
+/// `label_remove:<id>:<label>`, `status:<id>:<status>`, `priority:<id>:<int>`.
+pub fn mut_parse(encoded: str) -> Result<mut_Mutation, str> {
+    let parts = encoded.split(":")
+    let n = parts.len()
+    if n == 2 && parts[0] == "release" {
+        .Ok(mut_release(parts[1].clone()))
+    } else if n == 2 && parts[0] == "reopen" {
+        .Ok(mut_reopen(parts[1].clone()))
+    } else if n == 2 && parts[0] == "undefer" {
+        .Ok(mut_undefer(parts[1].clone()))
+    } else if n == 3 && parts[0] == "label_remove" {
+        .Ok(mut_remove_label(parts[1].clone(), parts[2].clone()))
+    } else if n == 3 && parts[0] == "status" {
+        let raw = parts[2].clone()
+        match serde_status_from_str(raw.clone()) {
+            .Some(s) => .Ok(mut_set_status(parts[1].clone(), s))
+            .None => .Err("invalid batch status: ${raw}")
+        }
+    } else if n == 3 && parts[0] == "priority" {
+        let raw = parts[2].clone()
+        match life_parse_i64(raw.clone()) {
+            .Some(p) => .Ok(mut_set_priority(parts[1].clone(), p))
+            .None => .Err("invalid batch priority: ${raw}")
+        }
+    } else {
+        .Err("invalid batch mutation: ${encoded}")
+    }
+}
+
+/// The task a mutation addresses — read from the value, not a variant match.
+pub fn mut_id(mutation: mut_Mutation) -> str {
+    mutation.id.clone()
+}
+
+// ─── task_mutation.gleam: pure apply ──────────────────────────────────────
+
+priv fn mut_copy_relationships(rels: Vec<Relationship>) -> Vec<Relationship> {
+    let out = Vec.new<Relationship>()
+    let i: u64 = 0
+    while i < rels.len() {
+        if rels.get_cloned(i) is .Some(r) {
+            out.push(Relationship {
+                target_id: r.target_id.clone()
+                relation: r.relation.clone()
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Apply `mutation` to `task` at `now`. Every arm is a no-op when its effect
+/// already holds, which is what makes a resubmitted batch safe.
+pub fn mut_apply(task: Task, mutation: mut_Mutation, now: i64) -> Result<Task, str> {
+    match mutation.kind {
+        .Release => mut_edit_release(task, now)
+        .Reopen => mut_edit_reopen(task, now)
+        .Undefer => mut_edit_undefer(task, now)
+        .RemoveLabel => match mutation.label {
+            .Some(label) => mut_edit_remove_label(task, label.clone(), now)
+            .None => .Err("label_remove requires a label: ${task.id}")
+        }
+        .SetStatus => match mutation.status {
+            .Some(status) => mut_edit_status(task, status.clone(), now)
+            .None => .Err("status mutation requires a status: ${task.id}")
+        }
+        .SetPriority => match mutation.priority {
+            .Some(priority) => mut_edit_priority(task, priority, now)
+            .None => .Err("priority mutation requires a priority: ${task.id}")
+        }
+    }
+}
+
+priv fn mut_edit_release(task: Task, now: i64) -> Result<Task, str> {
+    match task.status {
+        TaskStatus.InProgress => .Ok(mut_unassigned(task, now))
+        TaskStatus.Open => match task.assignee {
+            .Some(_) => .Ok(mut_unassigned(task, now))
+            .None => .Ok(task.clone())
+        }
+        _ => .Err("release requires an in_progress task: ${task.id}")
+    }
+}
+
+priv fn mut_edit_reopen(task: Task, now: i64) -> Result<Task, str> {
+    match task.status {
+        TaskStatus.Completed => .Ok(mut_reopened(task, now))
+        TaskStatus.Closed => .Ok(mut_reopened(task, now))
+        TaskStatus.Open => .Ok(task.clone())
+        _ => .Err("reopen requires a completed or closed task: ${task.id}")
+    }
+}
+
+priv fn mut_edit_undefer(task: Task, now: i64) -> Result<Task, str> {
+    match task.defer_until {
+        .None => .Ok(task.clone())
+        .Some(_) => .Ok(mut_undeferred(task, now))
+    }
+}
+
+priv fn mut_edit_remove_label(
+    task: Task,
+    label: str,
+    now: i64
+) -> Result<Task, str> {
+    if !task.labels.contains(label.clone()) {
+        .Ok(task.clone())
+    } else {
+        let kept = Vec.new<str>()
+        let i: u64 = 0
+        while i < task.labels.len() {
+            let value = task.labels[i].clone()
+            if value != label {
+                kept.push(value)
+            }
+            i += 1
+        }
+        .Ok(mut_relabelled(task, kept, now))
+    }
+}
+
+priv fn mut_edit_status(task: Task, next_status: TaskStatus, now: i64) -> Result<Task, str> {
+    if task.status == next_status {
+        .Ok(task.clone())
+    } else {
+        .Ok(mut_restatused(task, next_status, now))
+    }
+}
+
+priv fn mut_edit_priority(task: Task, priority: i64, now: i64) -> Result<Task, str> {
+    if task.priority == priority {
+        .Ok(task.clone())
+    } else {
+        .Ok(mut_reprioritised(task, priority, now))
+    }
+}
+
+pub fn mut_is_terminal(status: TaskStatus) -> bool {
+    match status {
+        TaskStatus.Completed => true
+        TaskStatus.Closed => true
+        TaskStatus.Open => false
+        TaskStatus.InProgress => false
+        TaskStatus.Blocked => false
+    }
+}
+
+// --- typed field edits (bankai: builder.update + rehash) ---
+
+/// Release shape: open work, owned by nobody, no lease.
+priv fn mut_unassigned(task: Task, now: i64) -> Task {
+    can_rehash(Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: TaskStatus.Open
+        assignee: .None
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: mut_copy_relationships(task.relationships)
+        labels: gph_copy_strs(task.labels)
+        content_hash: task.content_hash
+        parent_id: gph_opt_clone(task.parent_id)
+        kind: task.kind.clone()
+        defer_until: gph_opt_i64_copy(task.defer_until)
+        closure_reason: gph_opt_clone(task.closure_reason)
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: .None
+    })
+}
+
+/// Reopen shape: back to open work, closure reason retired, lease retired.
+priv fn mut_reopened(task: Task, now: i64) -> Task {
+    can_rehash(Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: TaskStatus.Open
+        assignee: gph_opt_clone(task.assignee)
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: mut_copy_relationships(task.relationships)
+        labels: gph_copy_strs(task.labels)
+        content_hash: task.content_hash
+        parent_id: gph_opt_clone(task.parent_id)
+        kind: task.kind.clone()
+        defer_until: gph_opt_i64_copy(task.defer_until)
+        closure_reason: .None
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: .None
+    })
+}
+
+priv fn mut_undeferred(task: Task, now: i64) -> Task {
+    can_rehash(Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task.status.clone()
+        assignee: gph_opt_clone(task.assignee)
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: mut_copy_relationships(task.relationships)
+        labels: gph_copy_strs(task.labels)
+        content_hash: task.content_hash
+        parent_id: gph_opt_clone(task.parent_id)
+        kind: task.kind.clone()
+        defer_until: .None
+        closure_reason: gph_opt_clone(task.closure_reason)
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: gph_opt_i64_copy(task.claim_lease_expires_at)
+    })
+}
+
+priv fn mut_relabelled(task: Task, labels: Vec<str>, now: i64) -> Task {
+    can_rehash(Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task.status.clone()
+        assignee: gph_opt_clone(task.assignee)
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: mut_copy_relationships(task.relationships)
+        labels: labels.clone()
+        content_hash: task.content_hash
+        parent_id: gph_opt_clone(task.parent_id)
+        kind: task.kind.clone()
+        defer_until: gph_opt_i64_copy(task.defer_until)
+        closure_reason: gph_opt_clone(task.closure_reason)
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: gph_opt_i64_copy(task.claim_lease_expires_at)
+    })
+}
+
+priv fn mut_restatused(task: Task, next_status: TaskStatus, now: i64) -> Task {
+    can_rehash(Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: next_status.clone()
+        assignee: gph_opt_clone(task.assignee)
+        priority: task.priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: mut_copy_relationships(task.relationships)
+        labels: gph_copy_strs(task.labels)
+        content_hash: task.content_hash
+        parent_id: gph_opt_clone(task.parent_id)
+        kind: task.kind.clone()
+        defer_until: gph_opt_i64_copy(task.defer_until)
+        closure_reason: gph_opt_clone(task.closure_reason)
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: gph_opt_i64_copy(task.claim_lease_expires_at)
+    })
+}
+
+priv fn mut_reprioritised(task: Task, priority: i64, now: i64) -> Task {
+    can_rehash(Task {
+        id: task.id.clone()
+        title: task.title.clone()
+        description: task.description.clone()
+        status: task.status.clone()
+        assignee: gph_opt_clone(task.assignee)
+        priority: priority
+        created_at: task.created_at
+        updated_at: now
+        relationships: mut_copy_relationships(task.relationships)
+        labels: gph_copy_strs(task.labels)
+        content_hash: task.content_hash
+        parent_id: gph_opt_clone(task.parent_id)
+        kind: task.kind.clone()
+        defer_until: gph_opt_i64_copy(task.defer_until)
+        closure_reason: gph_opt_clone(task.closure_reason)
+        gate_due: gph_opt_i64_copy(task.gate_due)
+        gate_satisfied: task.gate_satisfied
+        claim_lease_expires_at: gph_opt_i64_copy(task.claim_lease_expires_at)
+    })
+}
+
+// ─── task_update.gleam: one owner for composed field updates ──────────────
+
+/// The subset of the update grammar the composed update applies. `force` stays
+/// out: it only modifies the claim guard, not the fields.
+@derive(Eq)
+pub struct upd_Fields {
+    pub status: Option<TaskStatus>
+    pub claim: Option<str>
+    pub ttl: Option<str>
+    pub labels: Vec<str>
+    pub priority: Option<i64>
+    pub title: Option<str>
+    pub description: Option<str>
+    pub defer_until: Option<i64>
+}
+
+/// `changed` is false for an idempotent no-op (the caller must not write a new
+/// version); true when `task` is the next immutable version.
+@derive(Eq)
+pub struct upd_Applied {
+    pub changed: bool
+    pub task: Task
+}
+
+/// 0 = highest, 5 = lowest — the rule bankai kept in its CLI parser.
+pub fn upd_validate_priority(priority: i64) -> Result<i64, str> {
+    if priority >= 0 && priority <= 5 {
+        .Ok(priority)
+    } else {
+        .Err("invalid priority ${std.text.show(priority)}: expected 0-5 (0 = highest)")
+    }
+}
+
+pub fn upd_fields_empty() -> upd_Fields {
+    upd_Fields {
+        status: .None
+        claim: .None
+        ttl: .None
+        labels: []
+        priority: .None
+        title: .None
+        description: .None
+        defer_until: .None
+    }
+}
+
+/// Parse the raw update grammar into the typed fields the store applies.
+/// Validation order matches the old CLI path: status, priority, defer.
+pub fn upd_fields_from_args(
+    status: Option<str>,
+    priority: Option<str>,
+    defer_until: Option<str>,
+    claim: Option<str>,
+    ttl: Option<str>,
+    labels: Vec<str>,
+    title: Option<str>,
+    description: Option<str>
+) -> Result<upd_Fields, str> {
+    let parsed_status: Option<TaskStatus> = match status {
+        .None => .None
+        .Some(raw) => match serde_status_from_str(raw.clone()) {
+            .Some(v) => .Some(v)
+            .None => return .Err("invalid status: ${raw}")
+        }
+    }
+    let parsed_priority: Option<i64> = match priority {
+        .None => .None
+        .Some(raw) => match life_parse_i64(raw.clone()) {
+            .None => return .Err("invalid priority: ${raw}")
+            .Some(n) => match upd_validate_priority(n) {
+                .Ok(valid) => .Some(valid)
+                .Err(message) => return .Err(message)
+            }
+        }
+    }
+    let parsed_defer: Option<i64> = match defer_until {
+        .None => .None
+        .Some(raw) => match life_parse_i64(raw.clone()) {
+            .Some(n) => .Some(n)
+            .None => return .Err("defer timestamp must be an integer")
+        }
+    }
+    .Ok(upd_Fields {
+        status: parsed_status
+        claim: claim.clone()
+        ttl: ttl.clone()
+        labels: labels.clone()
+        priority: parsed_priority
+        title: title.clone()
+        description: description.clone()
+        defer_until: parsed_defer
+    })
+}
+
+/// Apply `fields` to `previous`. A claim implies `InProgress` when no explicit
+/// status was given (one claim semantic on every path), and terminal statuses
+/// retire the lease with the claim (bk-ccbf).
+pub fn upd_apply(previous: Task, fields: upd_Fields, now: i64) -> upd_Applied {
+    let effective_status: Option<TaskStatus> = match fields.status {
+        .Some(s) => .Some(s.clone())
+        .None => match fields.claim {
+            .Some(_) => .Some(TaskStatus.InProgress)
+            .None => .None
+        }
+    }
+    let added = Vec.new<str>()
+    let i: u64 = 0
+    while i < fields.labels.len() {
+        if fields.labels.get_cloned(i) is .Some(l) {
+            if !previous.labels.contains(l.clone()) {
+                added.push(l)
+            }
+        }
+        i += 1
+    }
+    let claim_changes = fields.claim.is_some()
+    let priority_changes = match fields.priority {
+        .Some(p) => previous.priority != p
+        .None => false
+    }
+    let title_changes = match fields.title {
+        .Some(t) => previous.title != t
+        .None => false
+    }
+    let description_changes = match fields.description {
+        .Some(d) => previous.description != d
+        .None => false
+    }
+    let status_changes = match effective_status {
+        .Some(s) => previous.status != s
+        .None => false
+    }
+    let defer_changes = match fields.defer_until {
+        .Some(d) => match previous.defer_until {
+            .Some(prev) => prev != d
+            .None => true
+        }
+        .None => false
+    }
+    let changed = !added.is_empty() || claim_changes || priority_changes || title_changes || description_changes || status_changes || defer_changes
+    if !changed {
+        return upd_Applied { changed: false, task: previous.clone() }
+    }
+    // New labels go ahead of the existing ones (bankai's append order).
+    let labels = Vec.new<str>()
+    let a: u64 = 0
+    while a < added.len() {
+        labels.push(added[a].clone())
+        a += 1
+    }
+    let b: u64 = 0
+    while b < previous.labels.len() {
+        labels.push(previous.labels[b].clone())
+        b += 1
+    }
+    let assignee: Option<str> = match fields.claim {
+        .Some(name) => .Some(name.clone())
+        .None => gph_opt_clone(previous.assignee)
+    }
+    // A claim stamps a fresh lease (bk-ccbf); a re-claim renews it.
+    let claimed_lease: Option<i64> = match fields.claim {
+        .Some(_) => lease_fresh(now, lease_ttl_from(gph_opt_clone(fields.ttl)))
+        .None => gph_opt_i64_copy(previous.claim_lease_expires_at)
+    }
+    let cleared_lease: Option<i64> = .None
+    let lease = match effective_status {
+        .Some(s) => if mut_is_terminal(s) { cleared_lease } else { claimed_lease }
+        .None => claimed_lease
+    }
+    let priority = match fields.priority {
+        .Some(p) => p
+        .None => previous.priority
+    }
+    let title = match fields.title {
+        .Some(v) => v.clone()
+        .None => previous.title.clone()
+    }
+    let description = match fields.description {
+        .Some(v) => v.clone()
+        .None => previous.description.clone()
+    }
+    let status = match effective_status {
+        .Some(s) => s.clone()
+        .None => previous.status.clone()
+    }
+    let defer_until: Option<i64> = match fields.defer_until {
+        .Some(d) => .Some(d)
+        .None => gph_opt_i64_copy(previous.defer_until)
+    }
+    let updated = can_rehash(Task {
+        id: previous.id.clone()
+        title: title
+        description: description
+        status: status
+        assignee: assignee
+        priority: priority
+        created_at: previous.created_at
+        updated_at: now
+        relationships: mut_copy_relationships(previous.relationships)
+        labels: labels
+        content_hash: previous.content_hash
+        parent_id: gph_opt_clone(previous.parent_id)
+        kind: previous.kind.clone()
+        defer_until: defer_until
+        closure_reason: gph_opt_clone(previous.closure_reason)
+        gate_due: gph_opt_i64_copy(previous.gate_due)
+        gate_satisfied: previous.gate_satisfied
+        claim_lease_expires_at: lease
+    })
+    upd_Applied { changed: true, task: updated }
+}
+
+// ─── task_lifecycle.gleam: store-facing transitions ───────────────────────
+
+/// One single-task transition: read the head, apply one mutation, write a new
+/// revision only when the content hash actually moved. A no-op mutation (the
+/// effect already holds) writes nothing and returns the head as it stands.
+pub fn life_update_one(mut s: bdb_Store, mutation: mut_Mutation, now: i64) -> Result<Task, str> needs { std.sys.Fs } {
+    let id = mut_id(mutation.clone())
+    let current = match life_get(s, id.clone())? {
+        .None => return .Err("task not found: ${id}")
+        .Some(t) => t
+    }
+    match mut_apply(current.clone(), mutation, now) {
+        .Err(e) => .Err(e)
+        .Ok(updated) => {
+            if updated.content_hash == current.content_hash {
+                .Ok(current)
+            } else {
+                match life_store(mut s, updated) {
+                    .Some(_) => .Ok(updated.clone())
+                    .None => .Err("task write failed: ${id}")
+                }
+            }
+        }
+    }
+}
+
+/// `life_update_one` for the four lifecycle verbs bankai exposed by name.
+pub fn life_release(mut s: bdb_Store, id: str, now: i64) -> Result<Task, str> needs { std.sys.Fs } {
+    life_update_one(mut s, mut_release(id), now)
+}
+
+pub fn life_reopen(mut s: bdb_Store, id: str, now: i64) -> Result<Task, str> needs { std.sys.Fs } {
+    life_update_one(mut s, mut_reopen(id), now)
+}
+
+pub fn life_undefer(mut s: bdb_Store, id: str, now: i64) -> Result<Task, str> needs { std.sys.Fs } {
+    life_update_one(mut s, mut_undefer(id), now)
+}
+
+pub fn life_remove_label(mut s: bdb_Store, id: str, label: str, now: i64) -> Result<Task, str> needs { std.sys.Fs } {
+    life_update_one(mut s, mut_remove_label(id, label), now)
+}
+
+/// The same transition over the composed field update. `.Some(applied)` is the
+/// next version; `.None` means nothing changed and nothing was written.
+pub fn life_update_fields(mut s: bdb_Store, id: str, fields: upd_Fields, now: i64) -> Result<Option<Task>, str> needs { std.sys.Fs } {
+    let current = match life_get(s, id.clone())? {
+        .None => return .Err("task not found: ${id}")
+        .Some(t) => t
+    }
+    let applied = upd_apply(current.clone(), fields, now)
+    if !applied.changed {
+        return .Ok(.None)
+    }
+    match life_store(mut s, applied.task) {
+        .Some(_) => .Ok(.Some(applied.task.clone()))
+        .None => .Err("task write failed: ${id}")
+    }
+}
+
+/// Store read with the failure set collapsed into one message.
+priv fn life_get(s: bdb_Store, id: str) -> Result<Option<Task>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(bdb_get_task(s, id.clone())?)
+    } catch {
+        blooddb.Error { .. } => .Err("task store read failed: ${id}")
+        std.sys.IoError { .. } => .Err("task store read failed: ${id}")
+        std.Malformed { .. } => .Err("task store read failed: ${id}")
+        std.json.Bad { .. } => .Err("task store read failed: ${id}")
+    }
+}
+
+/// Store one task as a new revision. A store failure is reported as `.None`
+/// rather than propagated, so the caller decides how loudly to fail.
+priv fn life_store(mut s: bdb_Store, task: Task) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        .Some(bdb_store_task(mut s, task)?)
+    } catch {
+        blooddb.Error { .. } => .None
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+}
+
+
+/// One batch outcome: how many mutations applied, whether the whole batch was
+/// already satisfied by the store's current state, and its fingerprint.
+@derive(Eq)
+pub struct life_BatchOutcome {
+    pub idempotency_key: str
+    pub fingerprint: str
+    pub mutations: u64
+    pub written: u64
+    pub replayed: bool
+    pub task_ids: Vec<str>
+}
+
+/// Replay detection without a receipt table: the batch is a replay exactly when
+/// every mutation in it is a no-op against the current store (deviation 2).
+pub fn life_batch(
+    mut s: bdb_Store,
+    idempotency_key: str,
+    encoded_mutations: Vec<str>,
+    now: i64
+) -> Result<life_BatchOutcome, str> needs { std.sys.Fs } {
+    if idempotency_key.len() == 0 {
+        return .Err("batch requires a non-empty idempotency key")
+    }
+    if encoded_mutations.is_empty() {
+        return .Err("batch requires at least one mutation")
+    }
+    let parsed = mut_parse_all(encoded_mutations.clone())?
+    mut_check_unique_ids(parsed.clone())?
+    let planned = life_plan(s, parsed.clone(), now)?
+    let fingerprint = life_fingerprint(encoded_mutations.clone())
+    let task_ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < planned.len() {
+        if planned.get_cloned(i) is .Some(p) {
+            task_ids.push(p.after.id.clone())
+            if p.after.content_hash != p.before.content_hash {
+                match life_store(mut s, p.after.clone()) {
+                    .Some(_) => ()
+                    .None => return .Err("batch write failed: ${p.after.id}")
+                }
+            }
+        }
+        i += 1
+    }
+    let written = life_count_written(planned.clone())
+    .Ok(life_BatchOutcome {
+        idempotency_key: idempotency_key.clone()
+        fingerprint: fingerprint
+        mutations: planned.len()
+        written: written
+        replayed: written == 0
+        task_ids: task_ids
+    })
+}
+
+/// One planned row: the head as it stands and the version the mutation wants.
+@derive(Eq)
+pub struct life_PlanRow {
+    pub before: Task
+    pub after: Task
+}
+
+priv fn life_plan(s: bdb_Store, mutations: Vec<mut_Mutation>, now: i64) -> Result<Vec<life_PlanRow>, str> needs { std.sys.Fs } {
+    let out = Vec.new<life_PlanRow>()
+    let i: u64 = 0
+    while i < mutations.len() {
+        if mutations.get_cloned(i) is .Some(m) {
+            let id = mut_id(m.clone())
+            let previous = match life_get(s, id.clone())? {
+                .None => return .Err("task not found: ${id}")
+                .Some(t) => t
+            }
+            match mut_apply(previous.clone(), m.clone(), now) {
+                .Err(e) => return .Err(e)
+                .Ok(updated) => out.push(life_PlanRow { before: previous, after: updated })
+            }
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn life_count_written(rows: Vec<life_PlanRow>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].after.content_hash != rows[i].before.content_hash {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn mut_parse_all(encoded: Vec<str>) -> Result<Vec<mut_Mutation>, str> {
+    let out = Vec.new<mut_Mutation>()
+    let i: u64 = 0
+    while i < encoded.len() {
+        match mut_parse(encoded[i].clone()) {
+            .Ok(m) => out.push(m)
+            .Err(e) => return .Err(e)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn mut_check_unique_ids(mutations: Vec<mut_Mutation>) -> Result<Vec<mut_Mutation>, str> {
+    let seen = Vec.new<str>()
+    let i: u64 = 0
+    while i < mutations.len() {
+        let id = mut_id(mutations[i].clone())
+        if seen.contains(id.clone()) {
+            return .Err("batch accepts at most one mutation per task")
+        }
+        seen.push(id)
+        i += 1
+    }
+    .Ok(mutations.clone())
+}
+
+/// Batch identity: SHA-256 over the newline-joined encoded mutations.
+pub fn life_fingerprint(encoded: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < encoded.len() {
+        if i > 0 {
+            b.push_byte(10)
+        }
+        b.push_str(encoded[i].clone())
+        i += 1
+    }
+    let text = b.to_str() catch { std.Malformed { .. } => "" }
+    bloodunison.hash_to_hex(bloodunison.hash_str(text))
+}
+
+// ─── task_view.gleam: the read-side spec ──────────────────────────────────
+
+@derive(Eq)
+pub enum view_SortField {
+    ById
+    ByPriority
+    ByCreated
+    ByUpdated
+}
+
+@derive(Eq)
+pub enum view_Direction {
+    Ascending
+    Descending
+}
+
+@derive(Eq)
+pub enum view_DeferredFilter {
+    AnyDeferred
+    DeferredOnly
+    NotDeferred
+}
+
+/// The filter/sort/page spec a listing request compiles into.
+@derive(Eq)
+pub struct view_Spec {
+    pub statuses: Vec<TaskStatus>
+    pub kinds: Vec<TaskKind>
+    pub priority_min: Option<i64>
+    pub priority_max: Option<i64>
+    pub assignee: Option<str>
+    pub labels_any: Vec<str>
+    pub labels_all: Vec<str>
+    pub deferred: view_DeferredFilter
+    pub created_after: Option<i64>
+    pub created_before: Option<i64>
+    pub updated_after: Option<i64>
+    pub updated_before: Option<i64>
+    pub sort: view_SortField
+    pub direction: view_Direction
+    pub offset: u64
+    pub limit: Option<u64>
+    pub compact: bool
+}
+
+pub fn view_default() -> view_Spec {
+    view_Spec {
+        statuses: []
+        kinds: []
+        priority_min: .None
+        priority_max: .None
+        assignee: .None
+        labels_any: []
+        labels_all: []
+        deferred: view_DeferredFilter.AnyDeferred
+        created_after: .None
+        created_before: .None
+        updated_after: .None
+        updated_before: .None
+        sort: view_SortField.ById
+        direction: view_Direction.Ascending
+        offset: 0
+        limit: .None
+        compact: false
+    }
+}
+
+/// Parse `--status/--kind/--priority-min/--priority-max/--assignee/--label/
+/// --label-any/--label-all/--deferred/--not-deferred/--created-after/
+/// --created-before/--updated-after/--updated-before/--sort/--asc/--desc/
+/// --offset/--limit/--compact/--explain`. Unknown flags are refused.
+pub fn view_parse(args: Vec<str>) -> Result<view_Spec, str> {
+    let spec = view_default()
+    let i: u64 = 0
+    let err: Option<str> = .None
+    while i < args.len() && err.is_none() {
+        let flag = args[i].clone()
+        if flag == "--status" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --status")
+            } else {
+                match serde_status_from_str(args[i + 1].clone()) {
+                    .Some(s) => {
+                        let next = Vec.new<TaskStatus>()
+                        next.push(s)
+                        let k: u64 = 0
+                        while k < spec.statuses.len() {
+                            next.push(spec.statuses[k].clone())
+                            k += 1
+                        }
+                        spec.statuses = next
+                    }
+                    .None => { err = .Some("invalid status: ${args[i + 1].clone()}") }
+                }
+                i += 1
+            }
+        } else if flag == "--kind" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --kind")
+            } else {
+                match view_kind_from_string(args[i + 1].clone()) {
+                    .Some(kind) => {
+                        let next = Vec.new<TaskKind>()
+                        next.push(kind)
+                        let k: u64 = 0
+                        while k < spec.kinds.len() {
+                            next.push(spec.kinds[k].clone())
+                            k += 1
+                        }
+                        spec.kinds = next
+                    }
+                    .None => { err = .Some("invalid task kind: ${args[i + 1].clone()}") }
+                }
+                i += 1
+            }
+        } else if flag == "--priority-min" {
+            match view_flag_i64(args, i, "priority-min") {
+                .Ok(v) => { spec.priority_min = .Some(v); i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--priority-max" {
+            match view_flag_i64(args, i, "priority-max") {
+                .Ok(v) => { spec.priority_max = .Some(v); i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--assignee" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --assignee")
+            } else {
+                spec.assignee = .Some(args[i + 1].clone())
+                i += 1
+            }
+        } else if flag == "--label" || flag == "--label-any" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for ${flag}")
+            } else {
+                spec.labels_any.push(args[i + 1].clone())
+                i += 1
+            }
+        } else if flag == "--label-all" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --label-all")
+            } else {
+                spec.labels_all.push(args[i + 1].clone())
+                i += 1
+            }
+        } else if flag == "--deferred" {
+            spec.deferred = view_DeferredFilter.DeferredOnly
+        } else if flag == "--not-deferred" {
+            spec.deferred = view_DeferredFilter.NotDeferred
+        } else if flag == "--created-after" {
+            match view_flag_i64(args, i, "created-after") {
+                .Ok(v) => { spec.created_after = .Some(v); i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--created-before" {
+            match view_flag_i64(args, i, "created-before") {
+                .Ok(v) => { spec.created_before = .Some(v); i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--updated-after" {
+            match view_flag_i64(args, i, "updated-after") {
+                .Ok(v) => { spec.updated_after = .Some(v); i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--updated-before" {
+            match view_flag_i64(args, i, "updated-before") {
+                .Ok(v) => { spec.updated_before = .Some(v); i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--sort" {
+            if i + 1 >= args.len() {
+                err = .Some("missing value for --sort")
+            } else {
+                match view_sort_from_string(args[i + 1].clone()) {
+                    .Some(sort) => { spec.sort = sort }
+                    .None => { err = .Some("invalid sort field: ${args[i + 1].clone()}") }
+                }
+                i += 1
+            }
+        } else if flag == "--desc" {
+            spec.direction = view_Direction.Descending
+        } else if flag == "--asc" {
+            spec.direction = view_Direction.Ascending
+        } else if flag == "--offset" {
+            match view_flag_u64(args, i, "offset") {
+                .Ok(v) => { spec.offset = v; i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--limit" {
+            match view_flag_u64(args, i, "limit") {
+                .Ok(v) => { spec.limit = .Some(v); i += 1 }
+                .Err(e) => { err = .Some(e) }
+            }
+        } else if flag == "--compact" {
+            spec.compact = true
+        } else if flag == "--explain" {
+            spec.compact = spec.compact
+        } else {
+            err = .Some("unknown task-view option: ${flag}")
+        }
+        i += 1
+    }
+    match err {
+        .Some(e) => .Err(e)
+        .None => .Ok(spec)
+    }
+}
+
+priv fn view_flag_i64(args: Vec<str>, i: u64, name: str) -> Result<i64, str> {
+    if i + 1 >= args.len() {
+        .Err("missing value for --${name}")
+    } else {
+        match life_parse_i64(args[i + 1].clone()) {
+            .Some(v) => .Ok(v)
+            .None => .Err("${name} must be an integer")
+        }
+    }
+}
+
+priv fn view_flag_u64(args: Vec<str>, i: u64, name: str) -> Result<u64, str> {
+    if i + 1 >= args.len() {
+        .Err("missing value for --${name}")
+    } else {
+        match life_parse_i64(args[i + 1].clone()) {
+            .None => .Err("${name} must be an integer")
+            .Some(v) => if v < 0 { .Err("${name} must be non-negative") } else { .Ok(v.to_u64()) }
+        }
+    }
+}
+
+pub fn view_sort_from_string(value: str) -> Option<view_SortField> {
+    match value {
+        "id" => .Some(view_SortField.ById)
+        "priority" => .Some(view_SortField.ByPriority)
+        "created" => .Some(view_SortField.ByCreated)
+        "created_at" => .Some(view_SortField.ByCreated)
+        "updated" => .Some(view_SortField.ByUpdated)
+        "updated_at" => .Some(view_SortField.ByUpdated)
+        _ => .None
+    }
+}
+
+pub fn view_kind_from_string(value: str) -> Option<TaskKind> {
+    match value {
+        "task" => .Some(TaskKind.DefaultTask)
+        "default" => .Some(TaskKind.DefaultTask)
+        "bug" => .Some(TaskKind.Bug)
+        "feature" => .Some(TaskKind.Feature)
+        "epic" => .Some(TaskKind.Epic)
+        "decision" => .Some(TaskKind.Decision)
+        "chore" => .Some(TaskKind.Chore)
+        "gate" => .Some(TaskKind.Gate)
+        "wisp" => .Some(TaskKind.Wisp)
+        _ => .None
+    }
+}
+
+/// Filter, sort, then page. `now` is what the deferred filter is measured against.
+pub fn view_apply(tasks: Vec<Task>, spec: view_Spec, now: i64) -> Vec<Task> {
+    let matched = Vec.new<Task>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(t) {
+            if view_matches(t.clone(), spec.clone(), now) {
+                matched.push(t)
+            }
+        }
+        i += 1
+    }
+    let sorted = view_sort(matched, spec.sort.clone(), spec.direction.clone())
+    view_page(sorted, spec.offset, spec.limit.clone())
+}
+
+/// The offset/limit slice of an already-filtered list. `view_envelope` and
+/// `view_apply` share this so a page can never disagree with its own total.
+pub fn view_page(tasks: Vec<Task>, offset: u64, limit: Option<u64>) -> Vec<Task> {
+    let out = Vec.new<Task>()
+    let take = match limit {
+        .Some(n) => n
+        .None => tasks.len()
+    }
+    let i: u64 = offset
+    let emitted: u64 = 0
+    while i < tasks.len() && emitted < take {
+        out.push(tasks[i].clone())
+        emitted += 1
+        i += 1
+    }
+    out
+}
+
+pub fn view_matches(task: Task, spec: view_Spec, now: i64) -> bool {
+    let status_ok = spec.statuses.is_empty() || spec.statuses.contains(task.status.clone())
+    let kind_ok = spec.kinds.is_empty() || spec.kinds.contains(task.kind.clone())
+    let pmin_ok = view_opt_min(task.priority, gph_opt_i64_copy(spec.priority_min))
+    let pmax_ok = view_opt_max(task.priority, gph_opt_i64_copy(spec.priority_max))
+    let assignee_ok = view_opt_str_match(gph_opt_clone(task.assignee), gph_opt_clone(spec.assignee))
+    let any_ok = view_labels_any(gph_copy_strs(task.labels), gph_copy_strs(spec.labels_any))
+    let all_ok = view_labels_all(gph_copy_strs(task.labels), gph_copy_strs(spec.labels_all))
+    let deferred_ok = view_deferred_matches(task.clone(), spec.deferred.clone(), now)
+    let created_after_ok = view_opt_min(task.created_at, gph_opt_i64_copy(spec.created_after))
+    let created_before_ok = view_opt_max(task.created_at, gph_opt_i64_copy(spec.created_before))
+    let updated_after_ok = view_opt_min(task.updated_at, gph_opt_i64_copy(spec.updated_after))
+    let updated_before_ok = view_opt_max(task.updated_at, gph_opt_i64_copy(spec.updated_before))
+    status_ok && kind_ok && pmin_ok && pmax_ok && assignee_ok && any_ok && all_ok && deferred_ok && created_after_ok && created_before_ok && updated_after_ok && updated_before_ok
+}
+
+priv fn view_deferred_matches(task: Task, filter: view_DeferredFilter, now: i64) -> bool {
+    match filter {
+        .AnyDeferred => true
+        .DeferredOnly => gph_is_deferred(task, now)
+        .NotDeferred => !gph_is_deferred(task, now)
+    }
+}
+
+priv fn view_labels_any(labels: Vec<str>, wanted: Vec<str>) -> bool {
+    if wanted.is_empty() {
+        true
+    } else {
+        let hit = false
+        let i: u64 = 0
+        while i < wanted.len() && !hit {
+            if labels.contains(wanted[i].clone()) {
+                hit = true
+            }
+            i += 1
+        }
+        hit
+    }
+}
+
+priv fn view_labels_all(labels: Vec<str>, wanted: Vec<str>) -> bool {
+    let ok = true
+    let i: u64 = 0
+    while i < wanted.len() && ok {
+        if !labels.contains(wanted[i].clone()) {
+            ok = false
+        }
+        i += 1
+    }
+    ok
+}
+
+priv fn view_opt_str_match(actual: Option<str>, expected: Option<str>) -> bool {
+    match expected {
+        .None => true
+        .Some(value) => match actual {
+            .Some(a) => a == value
+            .None => false
+        }
+    }
+}
+
+priv fn view_opt_min(actual: i64, expected: Option<i64>) -> bool {
+    match expected {
+        .None => true
+        .Some(value) => actual >= value
+    }
+}
+
+priv fn view_opt_max(actual: i64, expected: Option<i64>) -> bool {
+    match expected {
+        .None => true
+        .Some(value) => actual <= value
+    }
+}
+
+/// Stable order: the comparator falls through to id, so an equal key pair can
+/// never reshuffle between two runs of the same query.
+pub fn view_sort(tasks: Vec<Task>, field: view_SortField, direction: view_Direction) -> Vec<Task> {
+    let out = Vec.new<Task>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(t) {
+            out.push(t)
+        }
+        i += 1
+    }
+    out.sort_by { a, b => view_cmp(a, b, field.clone(), direction.clone()) }
+    out
+}
+
+priv fn view_cmp(a: Task, b: Task, field: view_SortField, direction: view_Direction) -> Ordering {
+    let base = match field {
+        .ById => view_str_cmp(a.id.clone(), b.id.clone()),
+        .ByPriority => {
+            let p = if a.priority < b.priority {
+                Ordering.Less
+            } else if a.priority > b.priority {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+            if p == Ordering.Equal { view_int_then_id(a.created_at, b.created_at, a.id.clone(), b.id.clone()) } else { p }
+        }
+        .ByCreated => view_int_then_id(a.created_at, b.created_at, a.id.clone(), b.id.clone()),
+        .ByUpdated => view_int_then_id(a.updated_at, b.updated_at, a.id.clone(), b.id.clone())
+    }
+    match direction {
+        .Ascending => base,
+        .Descending => view_reverse(base)
+    }
+}
+
+priv fn view_int_then_id(a: i64, b: i64, aid: str, bid: str) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        view_str_cmp(aid, bid)
+    }
+}
+
+priv fn view_str_cmp(a: str, b: str) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn view_reverse(value: Ordering) -> Ordering {
+    match value {
+        Ordering.Less => Ordering.Greater
+        Ordering.Greater => Ordering.Less
+        Ordering.Equal => Ordering.Equal
+    }
+}
+
+/// Count of tasks the spec matches, before paging.
+pub fn view_count(tasks: Vec<Task>, spec: view_Spec, now: i64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_cloned(i) is .Some(t) {
+            if view_matches(t.clone(), spec.clone(), now) {
+                n += 1
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+/// Page plus total as JSON text: `{"tasks": [...], "total": n, "offset": o,
+/// "returned": r}`. `compact` rows carry id/title/status/priority/kind/assignee.
+pub fn view_envelope(tasks: Vec<Task>, spec: view_Spec, now: i64) -> str {
+    let filtered = view_apply(tasks, view_Spec {
+        statuses: spec.statuses.clone()
+        kinds: spec.kinds.clone()
+        priority_min: spec.priority_min
+        priority_max: spec.priority_max
+        assignee: gph_opt_clone(spec.assignee)
+        labels_any: gph_copy_strs(spec.labels_any)
+        labels_all: gph_copy_strs(spec.labels_all)
+        deferred: spec.deferred.clone()
+        created_after: spec.created_after
+        created_before: spec.created_before
+        updated_after: spec.updated_after
+        updated_before: spec.updated_before
+        sort: spec.sort.clone()
+        direction: spec.direction.clone()
+        offset: 0
+        limit: .None
+        compact: spec.compact
+    }, now)
+    let paged = view_page(filtered.clone(), spec.offset, spec.limit.clone())
+    let parts = Vec.new<str>()
+    parts.push("{\"tasks\":[")
+    let i: u64 = 0
+    while i < paged.len() {
+        if paged.get_cloned(i) is .Some(t) {
+            if i > 0 {
+                parts.push(",")
+            }
+            parts.push(view_task_json(t.clone(), spec.compact))
+        }
+        i += 1
+    }
+    parts.push("],\"total\":")
+    parts.push(std.text.show(filtered.len()))
+    parts.push(",\"offset\":")
+    parts.push(std.text.show(spec.offset))
+    parts.push(",\"returned\":")
+    parts.push(std.text.show(paged.len()))
+    parts.push("}")
+    std.text.join(parts, "")
+}
+
+/// `{"count": n}` for a `--count` style listing.
+pub fn view_count_envelope(tasks: Vec<Task>, spec: view_Spec, now: i64) -> str {
+    let n = view_count(tasks, spec, now)
+    let parts = Vec.new<str>()
+    parts.push("{\"count\":")
+    parts.push(std.text.show(n))
+    parts.push("}")
+    std.text.join(parts, "")
+}
+
+/// `["--limit", "2"] -> true` — a flag-presence probe for callers that need it.
+pub fn view_has_flag(args: Vec<str>, flag: str) -> bool {
+    args.contains(flag)
+}
+
+@derive(std.Json)
+pub struct view_CompactRow {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub priority: i64
+    pub kind: str
+    pub assignee: Option<str>
+}
+
+priv fn view_task_json(task: Task, compact: bool) -> str {
+    if !compact {
+        serde_task_to_json_string(task.clone())
+    } else {
+        std.json.encode(view_CompactRow {
+            id: task.id.clone()
+            title: task.title.clone()
+            status: task_status_name(task.status.clone())
+            priority: task.priority
+            kind: task_kind_name(task.kind.clone())
+            assignee: gph_opt_clone(task.assignee)
+        })
+    }
+}
+
+// ─── tests ────────────────────────────────────────────────────────────────
+
+priv fn life_test_task(
+    move id: str,
+    move status: TaskStatus,
+    priority: i64,
+    created_at: i64
+) -> Task {
+    let title = "task ${id}"
+    let body = "lifecycle body for ${id}"
+    bld_build_full(
+        move id,
+        title,
+        body,
+        move status,
+        .None,
+        priority,
+        created_at,
+        created_at,
+        [],
+        ["core"],
+        .None,
+        TaskKind.DefaultTask
+    )
+}
+
+test "lease: fresh expiry, ttl parsing and expiry check" {
+    assert lease_fresh(1000, 30) == .Some(1000 + 30 * 1_000_000)
+    assert lease_ttl_from(.None) == 1800
+    assert lease_ttl_from(.Some("60")) == 60
+    assert lease_ttl_from(.Some("garbage")) == 1800
+    assert lease_is_expired(.None, 999) == false
+    assert lease_is_expired(.Some(100), 100) == true
+    assert lease_is_expired(.Some(101), 100) == false
+}
+
+test "claimant: a flag is never mistaken for a name" {
+    let args = Vec.new<str>()
+    args.push("alice")
+    assert lease_claimant_parse(args) == "alice"
+    let flags = Vec.new<str>()
+    flags.push("--repo")
+    flags.push(".")
+    assert lease_claimant_parse(flags) == "agent"
+    assert lease_claimant_parse(Vec.new<str>()) == "agent"
+}
+
+test "integers: parser accepts signed digits and refuses everything else" {
+    assert life_parse_i64("12") == .Some(12)
+    assert life_parse_i64("-3") == .Some(-3)
+    assert life_parse_i64("0") == .Some(0)
+    assert life_parse_i64("") == .None
+    assert life_parse_i64("-") == .None
+    assert life_parse_i64("1x") == .None
+}
+
+test "mutation: wire format parses every verb and refuses junk" {
+    match mut_parse("release:bk-1") {
+        .Ok(m) => {
+            assert m.kind == mut_Kind.Release
+            assert mut_id(m.clone()) == "bk-1"
+        }
+        .Err(_) => assert false
+    }
+    match mut_parse("reopen:bk-2") {
+        .Ok(m) => assert m.kind == mut_Kind.Reopen
+        .Err(_) => assert false
+    }
+    match mut_parse("undefer:bk-3") {
+        .Ok(m) => assert m.kind == mut_Kind.Undefer
+        .Err(_) => assert false
+    }
+    match mut_parse("label_remove:bk-4:core") {
+        .Ok(m) => {
+            assert m.kind == mut_Kind.RemoveLabel
+            assert m.label == .Some("core")
+        }
+        .Err(_) => assert false
+    }
+    match mut_parse("status:bk-5:completed") {
+        .Ok(m) => {
+            assert m.kind == mut_Kind.SetStatus
+            assert m.status == .Some(TaskStatus.Completed)
+        }
+        .Err(_) => assert false
+    }
+    match mut_parse("priority:bk-6:2") {
+        .Ok(m) => {
+            assert m.kind == mut_Kind.SetPriority
+            assert m.priority == .Some(2)
+        }
+        .Err(_) => assert false
+    }
+    match mut_parse("status:bk-5:nope") {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "invalid batch status: nope"
+    }
+    match mut_parse("nonsense") {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "invalid batch mutation: nonsense"
+    }
+}
+
+test "mutation: release and reopen move status, ownership and lease" {
+    let base = life_test_task("bk-1", TaskStatus.InProgress, 2, 10)
+    let owned = can_rehash(Task {
+        id: base.id.clone()
+        title: base.title.clone()
+        description: base.description.clone()
+        status: TaskStatus.InProgress
+        assignee: .Some("moe")
+        priority: base.priority
+        created_at: base.created_at
+        updated_at: base.updated_at
+        relationships: gph_copy_relationships(base.relationships)
+        labels: gph_copy_strs(base.labels)
+        content_hash: base.content_hash
+        parent_id: .None
+        kind: base.kind.clone()
+        defer_until: .None
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .Some(5000)
+    })
+    match mut_apply(owned.clone(), mut_release("bk-1"), 99) {
+        .Ok(t) => {
+            assert t.status == TaskStatus.Open
+            assert t.assignee == .None
+            assert t.claim_lease_expires_at == .None
+            assert t.updated_at == 99
+            assert can_content_hash_valid(t.clone())
+        }
+        .Err(_) => assert false
+    }
+    match mut_apply(owned.clone(), mut_reopen("bk-1"), 99) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "reopen requires a completed or closed task: bk-1"
+    }
+    let done = life_test_task("bk-2", TaskStatus.Completed, 1, 10)
+    match mut_apply(done.clone(), mut_reopen("bk-2"), 99) {
+        .Ok(t) => {
+            assert t.status == TaskStatus.Open
+            assert t.closure_reason == .None
+            assert t.claim_lease_expires_at == .None
+        }
+        .Err(_) => assert false
+    }
+    // Reopening an open task is a no-op, not an error.
+    match mut_apply(life_test_task("bk-3", TaskStatus.Open, 1, 1), mut_reopen("bk-3"), 99) {
+        .Ok(t) => assert t.status == TaskStatus.Open
+        .Err(_) => assert false
+    }
+}
+
+test "mutation: undefer, label removal, status and priority are idempotent" {
+    let base = life_test_task("bk-1", TaskStatus.Open, 2, 10)
+    let deferred = can_rehash(Task {
+        id: base.id.clone()
+        title: base.title.clone()
+        description: base.description.clone()
+        status: base.status.clone()
+        assignee: .None
+        priority: base.priority
+        created_at: base.created_at
+        updated_at: base.updated_at
+        relationships: []
+        labels: ["core", "port"]
+        content_hash: base.content_hash
+        parent_id: .None
+        kind: base.kind.clone()
+        defer_until: .Some(777)
+        closure_reason: .None
+        gate_due: .None
+        gate_satisfied: false
+        claim_lease_expires_at: .None
+    })
+    match mut_apply(deferred.clone(), mut_undefer("bk-1"), 50) {
+        .Ok(t) => {
+            assert t.defer_until == .None
+            assert t.updated_at == 50
+        }
+        .Err(_) => assert false
+    }
+    // No defer set: the same mutation changes nothing.
+    match mut_apply(base.clone(), mut_undefer("bk-1"), 50) {
+        .Ok(t) => assert bloodunison.hash_equal(t.content_hash, base.content_hash)
+        .Err(_) => assert false
+    }
+    match mut_apply(deferred.clone(), mut_remove_label("bk-1", "core"), 60) {
+        .Ok(t) => assert t.labels == ["port"]
+        .Err(_) => assert false
+    }
+    match mut_apply(deferred.clone(), mut_remove_label("bk-1", "absent"), 60) {
+        .Ok(t) => assert bloodunison.hash_equal(t.content_hash, deferred.content_hash)
+        .Err(_) => assert false
+    }
+    match mut_apply(deferred.clone(), mut_set_status("bk-1", TaskStatus.Blocked), 70) {
+        .Ok(t) => assert t.status == TaskStatus.Blocked
+        .Err(_) => assert false
+    }
+    match mut_apply(deferred.clone(), mut_set_status("bk-1", TaskStatus.Open), 70) {
+        .Ok(t) => assert bloodunison.hash_equal(t.content_hash, deferred.content_hash)
+        .Err(_) => assert false
+    }
+    match mut_apply(deferred.clone(), mut_set_priority("bk-1", 4), 80) {
+        .Ok(t) => assert t.priority == 4
+        .Err(_) => assert false
+    }
+    assert mut_is_terminal(TaskStatus.Completed)
+    assert mut_is_terminal(TaskStatus.Closed)
+    assert !mut_is_terminal(TaskStatus.Blocked)
+}
+
+test "update: fields parse with bankai validation order" {
+    match upd_fields_from_args(
+        .Some("open"),
+        .Some("2"),
+        .Some("30"),
+        .None,
+        .None,
+        ["core"],
+        .Some("t"),
+        .None
+    ) {
+        .Ok(f) => {
+            assert f.status == .Some(TaskStatus.Open)
+            assert f.priority == .Some(2)
+            assert f.defer_until == .Some(30)
+            assert f.labels == ["core"]
+        }
+        .Err(_) => assert false
+    }
+    match upd_fields_from_args(.Some("nope"), .None, .None, .None, .None, [], .None, .None) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "invalid status: nope"
+    }
+    match upd_fields_from_args(.None, .Some("9"), .None, .None, .None, [], .None, .None) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "invalid priority 9: expected 0-5 (0 = highest)"
+    }
+    match upd_fields_from_args(.None, .None, .Some("soon"), .None, .None, [], .None, .None) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "defer timestamp must be an integer"
+    }
+}
+
+test "update: claim implies in_progress, stamps a lease, terminal retires it" {
+    let base = life_test_task("bk-1", TaskStatus.Open, 2, 10)
+    let fields = upd_Fields {
+        status: .None
+        claim: .Some("moe")
+        ttl: .Some("60")
+        labels: ["fresh"]
+        priority: .Some(1)
+        title: .Some("renamed")
+        description: .None
+        defer_until: .Some(99)
+    }
+    let applied = upd_apply(base.clone(), fields, 1000)
+    assert applied.changed
+    assert applied.task.status == TaskStatus.InProgress
+    assert applied.task.assignee == .Some("moe")
+    assert applied.task.claim_lease_expires_at == .Some(1000 + 60 * 1_000_000)
+    assert applied.task.priority == 1
+    assert applied.task.title == "renamed"
+    assert applied.task.defer_until == .Some(99)
+    assert applied.task.labels == ["fresh", "core"]
+    assert applied.task.updated_at == 1000
+    assert can_content_hash_valid(applied.task.clone())
+    // Nothing to change: the caller must not write a new version.
+    let noop = upd_apply(base.clone(), upd_fields_empty(), 1000)
+    assert !noop.changed
+    // A claim always counts as a change (it renews the lease).
+    let reclaim = upd_Fields {
+        status: .Some(TaskStatus.InProgress)
+        claim: .Some("moe")
+        ttl: .None
+        labels: []
+        priority: .None
+        title: .None
+        description: .None
+        defer_until: .None
+    }
+    let again = upd_apply(applied.task.clone(), reclaim, 2000)
+    assert again.changed
+    assert again.task.claim_lease_expires_at == .Some(2000 + 1800 * 1_000_000)
+    // Terminal status retires the lease with the claim (bk-ccbf).
+    let closing = upd_Fields {
+        status: .Some(TaskStatus.Closed)
+        claim: .None
+        ttl: .None
+        labels: []
+        priority: .None
+        title: .None
+        description: .None
+        defer_until: .None
+    }
+    let closed = upd_apply(again.task.clone(), closing, 3000)
+    assert closed.changed
+    assert closed.task.status == TaskStatus.Closed
+    assert closed.task.claim_lease_expires_at == .None
+}
+
+test "lifecycle: one store write per change, no write when the effect holds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-life-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w2-life.bdb"))?
+        defer bdb_close_quiet(move s)
+        let task = life_test_task("bk-life-1", TaskStatus.InProgress, 2, 10)
+        let _ = bdb_store_task(mut s, task)?
+        let revs_before = bdb_revisions(s, "bk-life-1")?.len()
+        match life_release(mut s, "bk-life-1", 500) {
+            .Ok(t) => {
+                assert t.status == TaskStatus.Open
+                assert t.updated_at == 500
+            }
+            .Err(e) => assert e == ""
+        }
+        assert bdb_revisions(s, "bk-life-1")?.len() == revs_before + 1
+        // Release again: open, unassigned — nothing to do, no new revision.
+        match life_release(mut s, "bk-life-1", 600) {
+            .Ok(_) => assert true
+            .Err(e) => assert e == ""
+        }
+        assert bdb_revisions(s, "bk-life-1")?.len() == revs_before + 1
+        // A missing task is refused, not invented.
+        match life_release(mut s, "bk-ghost", 700) {
+            .Ok(_) => assert false
+            .Err(msg) => assert msg == "task not found: bk-ghost"
+        }
+    }
+}
+
+test "lifecycle: fields update writes only when the composed change is real" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-life-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w2-life.bdb"))?
+        defer bdb_close_quiet(move s)
+        let _ = bdb_store_task(mut s, life_test_task("bk-life-2", TaskStatus.Open, 2, 10))?
+        let empty = upd_fields_empty()
+        match life_update_fields(mut s, "bk-life-2", empty, 400) {
+            .Ok(v) => assert v.is_none()
+            .Err(e) => assert e == ""
+        }
+        let claim = upd_Fields {
+            status: .None
+            claim: .Some("moe")
+            ttl: .None
+            labels: []
+            priority: .None
+            title: .None
+            description: .None
+            defer_until: .None
+        }
+        match life_update_fields(mut s, "bk-life-2", claim, 400) {
+            .Ok(v) => {
+                assert v.is_some()
+                match v {
+                    .Some(t) => {
+                        assert t.status == TaskStatus.InProgress
+                        assert t.assignee == .Some("moe")
+                        assert t.claim_lease_expires_at == .Some(400 + 1800 * 1_000_000)
+                    }
+                    .None => assert false
+                }
+            }
+            .Err(e) => assert e == ""
+        }
+        let stored = bdb_get_task(s, "bk-life-2")?
+        if stored is .Some(t) {
+            assert t.status == TaskStatus.InProgress
+            assert t.assignee == .Some("moe")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "batch: applies once, replays without writing, refuses bad keys" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-life-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let s = bdb_open(std.path.join(dir.path(), "w2-life.bdb"))?
+        defer bdb_close_quiet(move s)
+        let _ = bdb_store_task(mut s, life_test_task("bk-b1", TaskStatus.Open, 2, 10))?
+        let _ = bdb_store_task(mut s, life_test_task("bk-b2", TaskStatus.Open, 3, 10))?
+        let encoded = Vec.new<str>()
+        encoded.push("priority:bk-b1:1")
+        encoded.push("status:bk-b2:in_progress")
+        match life_batch(mut s, "key-1", encoded.clone(), 900) {
+            .Ok(out) => {
+                assert out.mutations == 2
+                assert out.written == 2
+                assert !out.replayed
+                assert out.task_ids == ["bk-b1", "bk-b2"]
+                assert out.fingerprint.len() == 64
+            }
+            .Err(e) => assert e == ""
+        }
+        let stored = bdb_get_task(s, "bk-b1")?
+        if stored is .Some(t) { assert t.priority == 1 } else { assert false }
+        // Same batch again: every mutation is a no-op, so nothing is written.
+        match life_batch(mut s, "key-1", encoded.clone(), 901) {
+            .Ok(out) => {
+                assert out.written == 0
+                assert out.replayed
+                assert out.mutations == 2
+            }
+            .Err(e) => assert e == ""
+        }
+        match life_batch(mut s, "", encoded.clone(), 902) {
+            .Ok(_) => assert false
+            .Err(msg) => assert msg == "batch requires a non-empty idempotency key"
+        }
+        match life_batch(mut s, "key-2", Vec.new<str>(), 902) {
+            .Ok(_) => assert false
+            .Err(msg) => assert msg == "batch requires at least one mutation"
+        }
+        let dup = Vec.new<str>()
+        dup.push("priority:bk-b1:0")
+        dup.push("priority:bk-b1:1")
+        match life_batch(mut s, "key-3", dup, 903) {
+            .Ok(_) => assert false
+            .Err(msg) => assert msg == "batch accepts at most one mutation per task"
+        }
+    }
+}
+
+test "view: filter, sort and page agree with the envelope total" {
+    let a = life_test_task("bk-v1", TaskStatus.Open, 2, 10)
+    let b = life_test_task("bk-v2", TaskStatus.Open, 1, 50)
+    let c = life_test_task("bk-v3", TaskStatus.Open, 2, 20)
+    let tasks = Vec.new<Task>()
+    tasks.push(a.clone())
+    tasks.push(b.clone())
+    tasks.push(c.clone())
+    let by_priority = view_SortField.ByPriority
+    let sorted = view_sort(tasks.clone(), by_priority.clone(), view_Direction.Ascending)
+    assert sorted.len() == 3
+    assert sorted[0].id == "bk-v2"
+    assert sorted[1].id == "bk-v1"
+    assert sorted[2].id == "bk-v3"
+    let desc = view_sort(tasks.clone(), by_priority.clone(), view_Direction.Descending)
+    assert desc[0].id == "bk-v3"
+    let by_id = view_sort(tasks.clone(), view_SortField.ById, view_Direction.Ascending)
+    assert by_id[0].id == "bk-v1"
+    let page = view_page(sorted.clone(), 1, .Some(1))
+    assert page.len() == 1
+    assert page[0].id == "bk-v1"
+    assert view_page(sorted.clone(), 5, .None).len() == 0
+}
+
+test "view: spec filters on status, kind, priority and labels" {
+    let a = life_test_task("bk-f1", TaskStatus.Open, 1, 10)
+    let b = life_test_task("bk-f2", TaskStatus.Completed, 4, 20)
+    let tasks = Vec.new<Task>()
+    tasks.push(a.clone())
+    tasks.push(b.clone())
+    let args = Vec.new<str>()
+    args.push("--status")
+    args.push("open")
+    args.push("--priority-max")
+    args.push("2")
+    args.push("--label")
+    args.push("core")
+    args.push("--not-deferred")
+    args.push("--sort")
+    args.push("priority")
+    args.push("--limit")
+    args.push("5")
+    match view_parse(args) {
+        .Ok(spec) => {
+            assert spec.statuses.len() == 1
+            assert spec.priority_max == .Some(2)
+            assert spec.labels_any == ["core"]
+            assert spec.sort == view_SortField.ByPriority
+            assert spec.limit == .Some(5)
+            let matched = view_apply(tasks.clone(), spec.clone(), 0)
+            assert matched.len() == 1
+            assert matched[0].id == "bk-f1"
+            assert view_count(tasks.clone(), spec.clone(), 0) == 1
+            let env = view_envelope(tasks.clone(), spec.clone(), 0)
+            assert env.contains("\"total\":1")
+            assert env.contains("\"returned\":1")
+            assert env.contains("bk-f1")
+            let counted = view_count_envelope(tasks.clone(), spec.clone(), 0)
+            assert counted.contains("\"count\":1")
+        }
+        .Err(e) => assert e == ""
+    }
+    let bad = Vec.new<str>()
+    bad.push("--nope")
+    match view_parse(bad) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "unknown task-view option: --nope"
+    }
+    let neg = Vec.new<str>()
+    neg.push("--offset")
+    neg.push("-2")
+    match view_parse(neg) {
+        .Ok(_) => assert false
+        .Err(msg) => assert msg == "offset must be non-negative"
+    }
+    assert view_kind_from_string("default") == .Some(TaskKind.DefaultTask)
+    assert view_kind_from_string("wisp") == .Some(TaskKind.Wisp)
+    assert view_kind_from_string("bogus") == .None
+    assert view_sort_from_string("created_at") == .Some(view_SortField.ByCreated)
+    assert view_sort_from_string("bogus") == .None
+    let flags = Vec.new<str>()
+    flags.push("--compact")
+    assert view_has_flag(flags.clone(), "--compact")
+    assert !view_has_flag(flags, "--desc")
+}
+
+test "view: compact envelope rows carry the six listing fields only" {
+    let t = life_test_task("bk-c1", TaskStatus.Open, 2, 10)
+    let tasks = Vec.new<Task>()
+    tasks.push(t.clone())
+    let spec = view_default()
+    let compact = view_Spec {
+        statuses: spec.statuses.clone()
+        kinds: spec.kinds.clone()
+        priority_min: spec.priority_min
+        priority_max: spec.priority_max
+        assignee: gph_opt_clone(spec.assignee)
+        labels_any: gph_copy_strs(spec.labels_any)
+        labels_all: gph_copy_strs(spec.labels_all)
+        deferred: spec.deferred.clone()
+        created_after: spec.created_after
+        created_before: spec.created_before
+        updated_after: spec.updated_after
+        updated_before: spec.updated_before
+        sort: spec.sort.clone()
+        direction: spec.direction.clone()
+        offset: 0
+        limit: .None
+        compact: true
+    }
+    let env = view_envelope(tasks.clone(), compact, 0)
+    assert env.contains("\"id\":\"bk-c1\"")
+    assert env.contains("\"kind\":\"task\"")
+    assert env.contains("\"assignee\":null")
+    assert !env.contains("claim_lease_expires_at")
+    let full = view_envelope(tasks, spec, 0)
+    assert full.contains("claim_lease_expires_at")
+}

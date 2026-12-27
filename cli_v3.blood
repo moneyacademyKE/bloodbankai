@@ -1,0 +1,380 @@
+namespace bloodbankai
+
+// Wave 4–6 CLI glue: human input normalization, plain-text help, prime/onboard,
+// BloodDB v2 branch/snapshot/diff/merge, declarative TOML formulas, molecule ops
+// (pour/wisp/bond/squash), and human-readable views (--human / --pretty, tree, pipeline).
+
+priv fn cv3_has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn cv3_strip_flag(args: Vec<str>, flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] != flag { out.push(args[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+priv fn cv3_wants_human(args: Vec<str>) -> bool {
+    cv3_has_flag(args.clone(), "--human") || cv3_has_flag(args, "--pretty")
+}
+
+priv fn cv3_strip_human(args: Vec<str>) -> Vec<str> {
+    cv3_strip_flag(cv3_strip_flag(args, "--human"), "--pretty")
+}
+
+priv fn cv3_task_ids(workspace: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let tasks = match bcli_load_tasks(workspace) {
+        .Ok(ts) => ts
+        .Err(e) => return .Err(e.message.clone())
+    }
+    let ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < tasks.len() {
+        if tasks.get_view(i) is .Some(t) { ids.push(t.id.clone()) }
+        i += 1
+    }
+    .Ok(ids)
+}
+
+/// Resolve a full ID or unique Git-style prefix (e.g. `b835` -> `bk-b835`).
+pub fn cv3_resolve_task_id(workspace: str, needle: str) -> Result<str, str> needs { std.sys.Fs } {
+    let ids = cv3_task_ids(workspace)?
+    hin_resolve_prefix(needle, ids)
+}
+
+/// Normalize human flags before legacy/v2 dispatch:
+/// - `--priority P0|high|urgent` -> `--priority 0|1`
+/// - `--bug|--feature|--epic|--wisp|--gate|--chore|--decision|--task` -> `--kind <name>`
+/// - `--ttl 30m|2h|7d` -> `--ttl <secs>`
+/// - `--defer +2h|tomorrow|2026-12-31` -> `--defer <epoch_ns>`
+/// - `--expires-at +30m` -> `--expires-at <epoch_ns>`
+pub fn cv3_normalize_args(args: Vec<str>, now: i64) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if (tok == "--priority" || tok == "-p") && i + 1 < args.len() {
+            let p = hin_parse_priority(args[i + 1].clone())?
+            out.push("--priority")
+            out.push(std.text.show(p))
+            i += 2
+        } else if tok == "--ttl" && i + 1 < args.len() {
+            let secs = dur_parse_ttl_secs(args[i + 1].clone())?
+            out.push("--ttl")
+            out.push(std.text.show(secs))
+            i += 2
+        } else if (tok == "--defer" || tok == "--expires-at") && i + 1 < args.len() {
+            let ns = dur_parse_at(args[i + 1].clone(), now)?
+            out.push(tok)
+            out.push(std.text.show(ns))
+            i += 2
+        } else if hin_parse_kind_flag(tok.clone()) is .Some(k) {
+            out.push("--kind")
+            out.push(task_kind_name(k))
+            i += 1
+        } else {
+            out.push(tok)
+            i += 1
+        }
+    }
+    .Ok(out)
+}
+
+/// Expand short ID prefix on positional task-id verbs (`show`, `inspect`, `update`, `history`).
+pub fn cv3_expand_id_arg(workspace: str, args: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if args.len() < 2 { return .Ok(args.clone()) }
+    let verb = args[0].clone()
+    let needs_id = verb == "show" || verb == "inspect" || verb == "update" || verb == "history"
+    if !needs_id { return .Ok(args.clone()) }
+    let raw_id = args[1].clone()
+    if raw_id.starts_with("-") { return .Ok(args.clone()) }
+    let resolved = cv3_resolve_task_id(workspace, raw_id)?
+    let out = Vec.new<str>()
+    out.push(verb)
+    out.push(resolved)
+    let i: u64 = 2
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn cv3_parse_list_bindings(args: Vec<str>) -> Vec<(str, Vec<str>)> {
+    let out = Vec.new<(str, Vec<str>)>()
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if !tok.starts_with("--") {
+            let parts = tok.split("=")
+            if parts.len() >= 2 {
+                if parts.get_cloned(0) is .Some(k) {
+                    if parts.get_cloned(1) is .Some(rhs) {
+                        let vals = Vec.new<str>()
+                        let items = rhs.split(",")
+                        let j: u64 = 0
+                        while j < items.len() {
+                            if items.get_cloned(j) is .Some(v) {
+                                let t = v.trim()
+                                if !t.is_empty() { vals.push(t.clone()) }
+                            }
+                            j += 1
+                        }
+                        out.push((k, vals))
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn cv3_collect_kv_bindings(args: Vec<str>, start: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = start
+    while i < args.len() {
+        let tok = args[i].clone()
+        if tok.starts_with("--") {
+            i += 2
+        } else {
+            out.push(tok)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn cv3_formula_cmd(workspace: str, rest: Vec<str>) -> Result<str, str> needs { std.sys.Fs } {
+    if rest.is_empty() {
+        return .Err("usage: formula list|presets|install-presets|show <name>|cook <file> [k=v1,v2 ...]")
+    }
+    let sub = rest[0].clone()
+    if sub == "list" {
+        match form_list_formulas(workspace) {
+            .Ok(names) => .Ok(bcli_str_array(names))
+            .Err(e) => .Err(e.message)
+        }
+    } else if sub == "presets" {
+        .Ok(bcli_str_array(fpre_names()))
+    } else if sub == "install-presets" {
+        match fpre_install_all(workspace) {
+            .Ok(paths) => .Ok(bcli_str_array(paths))
+            .Err(e) => .Err(e.message)
+        }
+    } else if sub == "show" {
+        if rest.len() < 2 { return .Err("usage: formula show <preset-name>") }
+        match fpre_get(rest[1].clone()) {
+            .Some(src) => .Ok(src)
+            .None => .Err(hin_format_not_found("preset", rest[1].clone(), fpre_names()))
+        }
+    } else if sub == "cook" {
+        if rest.len() < 2 { return .Err("usage: formula cook <file> [var=v1,v2 ...]") }
+        let path = rest[1].clone()
+        let extra = bdisp_drop_first(bdisp_drop_first(rest))
+        let bindings = cv3_parse_list_bindings(extra)
+        match form_cook_file(path, bindings) {
+            .Ok(tpl) => {
+                let fields = Vec.new<(str, str)>()
+                fields.push(bcli_field("name", tpl.name.clone()))
+                fields.push(bcli_field_raw("nodes", bcli_json_u64(tpl.nodes.len())))
+                fields.push(bcli_field_raw("edges", bcli_json_u64(tpl.edges.len())))
+                fields.push(bcli_field_raw("variables", bcli_json_u64(tpl.variables.len())))
+                .Ok(bcli_obj(fields))
+            }
+            .Err(e) => .Err(e.message)
+        }
+    } else {
+        .Err("unknown formula subcommand: ${sub}")
+    }
+}
+
+priv fn cv3_mol_cmd(workspace: str, rest: Vec<str>, now: i64) -> Option<Result<str, str>>
+    needs { std.sys.Fs } {
+    if rest.is_empty() { return .None }
+    let sub = rest[0].clone()
+    if sub == "pour" {
+        if rest.len() < 2 { return .Some(.Err("usage: mol pour <template> [k=v ...] [--key K]")) }
+        let tpl = rest[1].clone()
+        let key = bdisp_flag_value(rest.clone(), "--key", "")
+        let bindings = cv3_collect_kv_bindings(rest, 2)
+        match mops_pour(workspace, tpl, bindings, key, now) {
+            .Ok(body) => .Some(.Ok(body))
+            .Err(e) => .Some(.Err(e.message))
+        }
+    } else if sub == "wisp" {
+        if rest.len() < 2 { return .Some(.Err("usage: mol wisp <template> [k=v ...] [--ttl 30m]")) }
+        let tpl = rest[1].clone()
+        let ttl_raw = bdisp_flag_value(rest.clone(), "--ttl", "3600")
+        let ttl_secs = match dur_parse_ttl_secs(ttl_raw) {
+            .Ok(s) => s
+            .Err(e) => return .Some(.Err(e))
+        }
+        let bindings = cv3_collect_kv_bindings(rest, 2)
+        match mops_wisp(workspace, tpl, bindings, ttl_secs, now) {
+            .Ok(body) => .Some(.Ok(body))
+            .Err(e) => .Some(.Err(e.message))
+        }
+    } else if sub == "bond" {
+        if rest.len() < 3 { return .Some(.Err("usage: mol bond <target-id> <template> [k=v ...]")) }
+        let target = match cv3_resolve_task_id(workspace.clone(), rest[1].clone()) {
+            .Ok(id) => id
+            .Err(e) => return .Some(.Err(e))
+        }
+        let tpl = rest[2].clone()
+        let bindings = cv3_collect_kv_bindings(rest, 3)
+        match mops_bond(workspace, target, tpl, bindings, now) {
+            .Ok(body) => .Some(.Ok(body))
+            .Err(e) => .Some(.Err(e.message))
+        }
+    } else if sub == "squash" {
+        if rest.len() < 3 { return .Some(.Err("usage: mol squash <instance-id> <summary-title>")) }
+        match mops_squash(workspace, rest[1].clone(), rest[2].clone(), now) {
+            .Ok(body) => .Some(.Ok(body))
+            .Err(e) => .Some(.Err(e.message))
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn cv3_human_history(workspace: str, id: str, now: i64) -> Result<str, str> needs { std.sys.Fs } {
+    let resolved = cv3_resolve_task_id(workspace.clone(), id)?
+    let path = bcli_db_path(workspace)
+    let s = bdb_open(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err("could not open task store: ${path}")
+        blooddb.Error { code, .. } => return .Err("task store error (${code}): ${path}")
+    }
+    defer bdb_close_quiet(move s)
+    let revs = bdb_revisions(s, resolved.clone()) catch {
+        _ => return .Err("could not read revisions for ${resolved}")
+    }
+    let tasks = Vec.new<Task>()
+    let i: u64 = 0
+    while i < revs.len() {
+        let rev = revs[i]
+        let found: Option<Task> = bdb_get_task_at(s, resolved.clone(), rev) catch {
+            _ => .None
+        }
+        if found is .Some(t) { tasks.push(t) }
+        i += 1
+    }
+    .Ok(hum_render_history_diff(tasks, now))
+}
+
+/// Top-level Wave 4–6 dispatcher. Returns `.Some(Result)` when handled, `.None` to fall through.
+pub fn cv3_dispatch(
+    workspace: str,
+    home: str,
+    args: Vec<str>,
+    now: i64
+) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.is_empty() { return .None }
+    if hlp_dispatch(args.clone()) is .Some(help_text) {
+        return .Some(.Ok(help_text))
+    }
+    if prime_dispatch(workspace.clone(), home, args.clone(), now) is .Some(res) {
+        return .Some(res)
+    }
+    if v2cli_dispatch(workspace.clone(), args.clone()) is .Some(res) {
+        return .Some(res)
+    }
+    let verb = args[0].clone()
+    let rest = bdisp_drop_first(args.clone())
+    if verb == "formula" {
+        return .Some(cv3_formula_cmd(workspace, rest))
+    }
+    if verb == "mol" {
+        return cv3_mol_cmd(workspace, rest, now)
+    }
+    if verb == "tree" {
+        if rest.is_empty() { return .Some(.Err("usage: tree <task-id>")) }
+        let root = match cv3_resolve_task_id(workspace.clone(), rest[0].clone()) {
+            .Ok(id) => id
+            .Err(e) => return .Some(.Err(e))
+        }
+        let tasks = match bcli_load_tasks(workspace) {
+            .Ok(ts) => ts
+            .Err(e) => return .Some(.Err(e.message.clone()))
+        }
+        return .Some(.Ok(hum_render_tree(tasks, root)))
+    }
+    if verb == "pipeline" {
+        let tasks = match bcli_load_tasks(workspace) {
+            .Ok(ts) => ts
+            .Err(e) => return .Some(.Err(e.message.clone()))
+        }
+        return .Some(.Ok(hum_render_pipeline(tasks)))
+    }
+    if cv3_wants_human(rest.clone()) {
+        let clean = cv3_strip_human(rest)
+        if verb == "list" {
+            return match bcli_list_cmd(workspace, clean) {
+                .Ok(ts) => .Some(.Ok(hum_render_task_list(ts, now)))
+                .Err(e) => .Some(.Err(e.message.clone()))
+            }
+        }
+        if verb == "ready" {
+            return match bcli_ready_cmd(workspace, clean, now) {
+                .Ok(ts) => .Some(.Ok(hum_render_task_list(ts, now)))
+                .Err(e) => .Some(.Err(e.message.clone()))
+            }
+        }
+        if verb == "history" {
+            if clean.is_empty() { return .Some(.Err("usage: history <task-id> --human")) }
+            return .Some(cv3_human_history(workspace, clean[0].clone(), now))
+        }
+        if verb == "memory" && !clean.is_empty() && clean[0] == "list" {
+            return match mem_all(workspace) {
+                .Ok(ms) => .Some(.Ok(hum_render_memories(ms, now)))
+                .Err(e) => .Some(.Err(e))
+            }
+        }
+    }
+    .None
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+test "cv3_normalize_args translates human priority, kind shorthands, and durations" {
+    let now: i64 = 1_700_000_000_000_000_000
+    let raw = Vec.new<str>()
+    raw.push("create")
+    raw.push("Fix parser")
+    raw.push("--bug")
+    raw.push("--priority")
+    raw.push("P0")
+    raw.push("--ttl")
+    raw.push("30m")
+    let norm = cv3_normalize_args(raw, now).value()?
+    assert norm[2] == "--kind"
+    assert norm[3] == "bug"
+    assert norm[4] == "--priority"
+    assert norm[5] == "0"
+    assert norm[6] == "--ttl"
+    assert norm[7] == "1800"
+}
+
+test "cv3_dispatch serves plain-text help and formula presets" {
+    provide { std.sys.Host } {
+        let help_args = Vec.new<str>()
+        help_args.push("--help")
+        let h = cv3_dispatch("/ws", "/home", help_args, 0)
+        assert h is .Some(.Ok(txt)) && txt.contains("bloodbankai") && !txt.starts_with("{")
+
+        let pre_args = Vec.new<str>()
+        pre_args.push("formula")
+        pre_args.push("presets")
+        let p = cv3_dispatch("/ws", "/home", pre_args, 0)
+        assert p is .Some(.Ok(body)) && body.contains("release-ceremony")
+    }
+}

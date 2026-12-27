@@ -1,0 +1,1251 @@
+namespace bloodbankai
+
+// Pillar 2 — mobile rules: content-addressed, executable, sync-able.
+//
+// A "rule" is a bloodunison S-expression source string. Its identity is the
+// SHA-256 of its source bytes (`bloodunison.hash_bytes`). Rules are registered
+// in a registry, gated by an allow-list, executed on the pure bloodunison repl
+// surface, and synced across registries by hash (identical sources dedupe).
+//
+// Ported from bankai/src/bankai/rules/{registry,store,service}.gleam and
+// bankai/src/bankai/metrics_view.gleam.
+//
+// SECURITY (per ADR-0003, layered defense in depth):
+//   - Trust:      a rule runs only if its hash is explicitly approved;
+//                 register != approve (registration is arrival, approval is trust).
+//   - Capability: rules are pure — the eval surface exposes no file/net/proc
+//                 builtins.
+//   - Resource:   every eval names a wall-clock budget (default 1s).
+//   - Isolation:  PORT NOTE (honest divergence). The Gleam build ran each eval
+//                 in an unlinked BEAM process killed on timeout, heap words and
+//                 reductions (`bankai_rule_worker_ffi`). Blood has no BEAM
+//                 process to kill and the bloodunison evaluator is pure over its
+//                 own surface, so the budget constants are recorded and threaded
+//                 through the call path, but there is no enforcement kill. Same
+//                 policy, weaker enforcement — named, not papered over.
+//
+// Deliberate divergences from the Gleam originals:
+//   * One owned error shape (`RuleError.message`) instead of Gleam's bare
+//     `String`: Blood refuses to raise a `str`, and one module-wide error keeps
+//     every `?` legal without a variant zoo (same choice as `sync.blood`).
+//   * No FFI and no Mnesia. The Gleam store was an Erlang module over Mnesia
+//     (`bankai_rules_ffi`); BloodBankai persists through capability-checked
+//     `std.sys.Fs` (two workspace JSONL logs) and reads task views from the
+//     `.bdb` store. Every store verb is hermetically testable.
+//   * No ETS. `metrics_view.gleam` read one Erlang ETS table; Blood's metrics
+//     registry is a value (`bloodunison.MetRegistry`), so the reader takes it.
+//   * No clock read inside parsing. `rule_svc_evaluate` reads the clock only to
+//     time the eval itself (`std.sys.Clock`), never for identity.
+//
+// Flat-namespace discipline: every top-level item carries `rule_` (types:
+// `Rule...`) so parallel port workers never collide.
+
+/// The module's one error: Blood cannot raise a bare `str`.
+pub struct RuleError {
+    pub message: str
+}
+
+pub fn rule_error(message: str) -> RuleError {
+    RuleError { message: message.clone() }
+}
+
+/// Default wall-clock budget for a single rule eval (ms).
+pub const rule_default_eval_timeout_ms: i64 = 1000
+
+/// Hard worker heap cap in BEAM words (~2 MiB on a 64-bit VM). Recorded for
+/// parity with the Gleam budget; see the isolation port note above.
+pub const rule_default_eval_max_heap_words: u64 = 262_144
+
+/// Maximum reductions recorded for one rule evaluation (parity constant).
+pub const rule_default_eval_reduction_limit: u64 = 250_000
+
+/// Bounded artifact limits enforced by the service layer.
+pub const rule_max_source_chars: u64 = 16_384
+
+pub const rule_max_name_chars: u64 = 256
+
+// --- content-addressed registry (bankai/src/bankai/rules/registry.gleam) ---
+
+/// One registered rule: name, S-expression source, content hash.
+@derive(Eq)
+pub struct RuleRec {
+    pub name: str
+    pub source: str
+    pub hash: bloodunison.Hash
+}
+
+/// A registry: rules plus the LOCAL approval allow-list (hex hash text).
+/// The allow-list is never propagated by `rule_registry_merge`.
+@derive(Eq)
+pub struct RuleRegistry {
+    pub rules: Vec<RuleRec>
+    pub approved: Vec<str>
+}
+
+/// The registry key of a content hash: its 64-char hex text.
+pub fn rule_hash_key(h: bloodunison.Hash) -> str {
+    bloodunison.hash_to_hex(h)
+}
+
+/// Content address of a rule source = SHA-256 of the source bytes.
+pub fn rule_source_hash(source: str) -> bloodunison.Hash {
+    bloodunison.hash_bytes(std.bytes.of_str(source))
+}
+
+pub fn rule_source_hash_text(source: str) -> str {
+    rule_hash_key(rule_source_hash(source))
+}
+
+pub fn rule_registry_new() -> RuleRegistry {
+    RuleRegistry {
+        rules: Vec.new<RuleRec>()
+        approved: Vec.new<str>()
+    }
+}
+
+priv fn rule_copy_rec(r: RuleRec) -> RuleRec {
+    RuleRec {
+        name: r.name.clone()
+        source: r.source.clone()
+        hash: r.hash.clone()
+    }
+}
+
+/// Insert-or-replace one record in `rules` keyed by its content hash.
+priv fn rule_insert_rec(rules: Vec<RuleRec>, rec: RuleRec) -> Vec<RuleRec> {
+    let key = rule_hash_key(rec.hash.clone())
+    let out = Vec.new<RuleRec>()
+    let seen = false
+    let i: u64 = 0
+    while i < rules.len() {
+        if rules.get_cloned(i) is .Some(e) {
+            if rule_hash_key(e.hash.clone()) == key {
+                out.push(rule_copy_rec(rec.clone()))
+                seen = true
+            } else {
+                out.push(e)
+            }
+        }
+        i += 1
+    }
+    if !seen {
+        out.push(rec.clone())
+    }
+    out
+}
+
+/// Copy `xs`, then append `x` only when it is not already present.
+priv fn rule_push_unique(xs: Vec<str>, x: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs.get_cloned(i) is .Some(v) {
+            out.push(v)
+        }
+        i += 1
+    }
+    if !out.contains(x.clone()) {
+        out.push(x.clone())
+    }
+    out
+}
+
+/// Register a rule. NOT auto-approved — call `rule_registry_approve` to make it
+/// executable. (ADR-0003: registration is arrival, approval is trust.)
+pub fn rule_registry_register(
+    reg: RuleRegistry,
+    name: str,
+    source: str
+) -> RuleRegistry {
+    let h = rule_source_hash(source.clone())
+    let rec = RuleRec { name: name.clone(), source: source.clone(), hash: h }
+    RuleRegistry {
+        rules: rule_insert_rec(reg.rules.clone(), rec)
+        approved: reg.approved.clone()
+    }
+}
+
+pub fn rule_registry_lookup(
+    reg: RuleRegistry,
+    h: bloodunison.Hash
+) -> Option<RuleRec> {
+    let key = rule_hash_key(h)
+    let i: u64 = 0
+    while i < reg.rules.len() {
+        if reg.rules.get_cloned(i) is .Some(e) {
+            if rule_hash_key(e.hash.clone()) == key {
+                return .Some(rule_copy_rec(e))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn rule_registry_approve(
+    reg: RuleRegistry,
+    h: bloodunison.Hash
+) -> RuleRegistry {
+    let key = rule_hash_key(h)
+    RuleRegistry {
+        rules: reg.rules.clone()
+        approved: rule_push_unique(reg.approved.clone(), key)
+    }
+}
+
+pub fn rule_registry_revoke(
+    reg: RuleRegistry,
+    h: bloodunison.Hash
+) -> RuleRegistry {
+    let key = rule_hash_key(h)
+    let approved = Vec.new<str>()
+    let i: u64 = 0
+    while i < reg.approved.len() {
+        if reg.approved.get_cloned(i) is .Some(a) {
+            if a != key {
+                approved.push(a)
+            }
+        }
+        i += 1
+    }
+    RuleRegistry { rules: reg.rules.clone(), approved: approved }
+}
+
+pub fn rule_registry_is_approved(
+    reg: RuleRegistry,
+    h: bloodunison.Hash
+) -> bool {
+    reg.approved.contains(rule_hash_key(h))
+}
+
+/// Content-addressed sync: union two registries by rule hash (identical sources
+/// dedupe — same hash). BUT approvals stay LOCAL — BUG-06 fix: the old code
+/// union-ed approvals, letting a rule approved on ANY rig become executable
+/// everywhere after merge, bypassing ADR-0003's trust layer. Sync propagates
+/// RULES (data), never TRUST — each rig approves locally.
+pub fn rule_registry_merge(a: RuleRegistry, b: RuleRegistry) -> RuleRegistry {
+    let rules = a.rules.clone()
+    let i: u64 = 0
+    while i < b.rules.len() {
+        if b.rules.get_cloned(i) is .Some(e) {
+            rules = rule_insert_rec(rules, e)
+        }
+        i += 1
+    }
+    RuleRegistry { rules: rules, approved: a.approved.clone() }
+}
+
+pub fn rule_registry_count(reg: RuleRegistry) -> u64 {
+    reg.rules.len()
+}
+
+// --- the pure evaluator surface ---
+
+/// Quote one text value as a Blood string literal so task-view data can never
+/// escape into syntax (mirrors the Gleam `quote_text`).
+pub fn rule_quote_text(text: str) -> str {
+    let escaped = text
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    "\"${escaped}\""
+}
+
+/// The expression a rule source is applied as: a pure unary lambda over an
+/// immutable text view, `(<source> "<input>")`.
+pub fn rule_eval_expression(source: str, input_json: str) -> str {
+    "(${source} ${rule_quote_text(input_json)})"
+}
+
+/// A repl reply is a failure when it is one of bloodunison's diagnostics.
+priv fn rule_reply_is_error(reply: str) -> bool {
+    reply.starts_with("parse error")
+        || reply.starts_with("type error")
+        || reply.starts_with("elaborate error")
+        || reply.starts_with("eval error")
+}
+
+/// Evaluate one rule source on a fresh pure repl session and classify the reply.
+pub fn rule_eval_source(source: str) -> Result<str, RuleError> {
+    let st = bloodunison.new_repl()
+    let reply = bloodunison.repl_eval_line(mut st, source)
+    if rule_reply_is_error(reply.clone()) {
+        .Err(rule_error(reply))
+    } else {
+        .Ok(reply)
+    }
+}
+
+/// Evaluate a rule source applied to a bounded input view.
+pub fn rule_eval_source_with_input(
+    source: str,
+    input_json: str
+) -> Result<str, RuleError> {
+    rule_eval_source(rule_eval_expression(source, input_json))
+}
+
+/// Run one rule source under the recorded resource budget. `input_json` is
+/// `.None` for a bare source, `.Some(view)` to apply it as a unary lambda.
+/// See the isolation port note at the top of this file: the budget is named,
+/// not enforced by a kill.
+pub fn rule_run_bounded(
+    source: str,
+    input_json: Option<str>,
+    timeout_ms: i64
+) -> Result<str, RuleError> {
+    let _ = timeout_ms
+    match input_json {
+        .None => rule_eval_source(source)
+        .Some(view) => rule_eval_source_with_input(source, view)
+    }
+}
+
+/// Run at the default budget.
+pub fn rule_run_isolated(
+    source: str,
+    input_json: Option<str>
+) -> Result<str, RuleError> {
+    rule_run_bounded(source, input_json, rule_default_eval_timeout_ms)
+}
+
+/// Execute an approved rule with an explicit wall-clock budget (ms).
+pub fn rule_eval_with_timeout(
+    reg: RuleRegistry,
+    h: bloodunison.Hash,
+    timeout_ms: i64
+) -> Result<str, RuleError> {
+    match rule_registry_lookup(reg.clone(), h.clone()) {
+        .None => .Err(rule_error("no such rule"))
+        .Some(rec) => {
+            if rule_registry_is_approved(reg, h) {
+                rule_run_bounded(rec.source, .None, timeout_ms)
+            } else {
+                .Err(rule_error("rule not approved (allow-list denied)"))
+            }
+        }
+    }
+}
+
+/// Execute an approved rule at the default budget.
+pub fn rule_eval(
+    reg: RuleRegistry,
+    h: bloodunison.Hash
+) -> Result<str, RuleError> {
+    rule_eval_with_timeout(reg, h, rule_default_eval_timeout_ms)
+}
+
+/// Witness line for a rule run, using bloodunison's evidence kinds. The audit
+/// log stays the operational record; this is the portable fact.
+pub fn rule_witness(outcome: str) -> str {
+    let kind = bloodunison.kind_name(bloodunison.Kind.Test)
+    let verdict = if outcome == "ok" { "pass" } else { "fail" }
+    "${kind}:${verdict}"
+}
+
+// --- durable rule store (bankai/src/bankai/rules/store.gleam) ---
+//
+// PORT NOTE: the Gleam store was an Erlang FFI over Mnesia (`bankai_rules_ffi`).
+// BloodBankai persists through capability-checked `std.sys.Fs`, so one
+// workspace holds two JSONL logs:
+//   <workspace>/rules.jsonl       — the registered artifacts
+//   <workspace>/rule_audit.jsonl  — the append-only audit stream
+// Every verb declares `needs { std.sys.Fs }` and is testable under
+// `provide { std.sys.Host }`.
+
+/// One registered rule artifact as stored.
+@derive(std.Json)
+pub struct RuleArtifactRow {
+    pub hash: str
+    pub name: str
+    pub source: str
+    pub approved: bool
+}
+
+/// One audit record of a rule run. `sequence` is 1-based within that rule's own
+/// stream; an empty `hash` selects the whole local log.
+@derive(std.Json)
+pub struct RuleAuditRow {
+    pub sequence: u64
+    pub hash: str
+    pub caller: str
+    pub input_hash: str
+    pub task_id: str
+    pub task_hash: str
+    pub duration_ns: i64
+    pub outcome: str
+    pub result: str
+}
+
+/// Parsed `evaluate` options: which caller ran it, which task view was bound.
+@derive(Eq)
+pub struct RuleEvalArgs {
+    pub caller: str
+    pub task_id: Option<str>
+}
+
+/// The immutable input view handed to a rule: JSON text plus the reference and
+/// content hash it was built from.
+pub struct RuleTaskView {
+    pub input_json: str
+    pub task_ref: str
+    pub task_hash: str
+}
+
+/// Workspace path of the registered-artifact log.
+pub fn rule_store_rules_path(workspace: str) -> str {
+    std.path.join(workspace, "rules.jsonl")
+}
+
+/// Workspace path of the audit log.
+pub fn rule_store_audit_path(workspace: str) -> str {
+    std.path.join(workspace, "rule_audit.jsonl")
+}
+
+/// Workspace path of the `.bdb` task database a rule's input view reads from.
+pub fn rule_store_task_db_path(workspace: str) -> str {
+    std.path.join(workspace, "tasks.bdb")
+}
+
+/// Read every non-empty line of `path`; a missing file is an empty set and an
+/// unreadable one is an error — masking it would let the next flush destroy
+/// whatever is actually on disk.
+priv fn rule_read_lines(path: str) -> Result<Vec<str>, RuleError>
+    needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(rule_error("rule store could not be read: $path"))
+    }
+    if !present {
+        return .Ok(Vec.new<str>())
+    }
+    let body = std.sys.Fs.read_text(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(rule_error("rule store could not be read: $path"))
+        std.Malformed { .. } => return .Err(rule_error("rule store is not valid UTF-8: $path"))
+    }
+    let out = Vec.new<str>()
+    let lines = body.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            out.push(line.clone())
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Write `lines` as one newline-terminated text file.
+priv fn rule_write_lines(path: str, lines: Vec<str>) -> Result<(), RuleError>
+    needs { std.sys.Fs } {
+    let joined = std.text.join(lines, "\n")
+    let body = if lines.len() > 0 { "${joined}\n" } else { "" }
+    std.sys.Fs.write(path.clone(), std.bytes.of_str(body)) catch {
+        std.sys.IoError { .. } => return .Err(rule_error("could not persist rule store: $path"))
+    }
+    .Ok(())
+}
+
+/// Create one empty file when absent.
+priv fn rule_touch(path: str) -> Result<(), RuleError> needs { std.sys.Fs } {
+    let present = std.sys.Fs.exists(path.clone()) catch {
+        std.sys.IoError { .. } => return .Err(rule_error("rule store could not be read: $path"))
+    }
+    if present {
+        return .Ok(())
+    }
+    std.sys.Fs.write(path.clone(), Vec.new<u8>()) catch {
+        std.sys.IoError { .. } => return .Err(rule_error("could not persist rule store: $path"))
+    }
+    .Ok(())
+}
+
+/// Create the workspace and both empty logs when absent. Idempotent.
+pub fn rule_store_init(workspace: str) -> Result<(), RuleError>
+    needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(workspace.clone()) catch {
+        std.sys.IoError { .. } => return .Err(rule_error("could not create rule workspace: $workspace"))
+    }
+    rule_touch(rule_store_rules_path(workspace.clone()))?
+    rule_touch(rule_store_audit_path(workspace))
+}
+
+priv fn rule_load_artifacts(workspace: str) -> Result<Vec<RuleArtifactRow>, RuleError>
+    needs { std.sys.Fs } {
+    let lines = rule_read_lines(rule_store_rules_path(workspace))?
+    let out = Vec.new<RuleArtifactRow>()
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines.get_view(i) is .Some(line) {
+            let row = std.json.decode<RuleArtifactRow>(line.clone()) catch {
+                std.json.Bad { .. } => return .Err(rule_error("rule record decode failed"))
+            }
+            out.push(row)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn rule_flush_artifacts(
+    workspace: str,
+    rows: Vec<RuleArtifactRow>
+) -> Result<(), RuleError> needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(row) {
+            lines.push(std.json.encode(row))
+        }
+        i += 1
+    }
+    rule_write_lines(rule_store_rules_path(workspace), lines)
+}
+
+priv fn rule_load_audits(workspace: str) -> Result<Vec<RuleAuditRow>, RuleError>
+    needs { std.sys.Fs } {
+    let lines = rule_read_lines(rule_store_audit_path(workspace))?
+    let out = Vec.new<RuleAuditRow>()
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines.get_view(i) is .Some(line) {
+            let row = std.json.decode<RuleAuditRow>(line.clone()) catch {
+                std.json.Bad { .. } => return .Err(rule_error("rule audit decode failed"))
+            }
+            out.push(row)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Register a rule record. A re-registration of the same hash keeps its
+/// approval flag: trust is neither re-granted nor silently dropped.
+pub fn rule_store_register(
+    workspace: str,
+    name: str,
+    source: str
+) -> Result<str, RuleError> needs { std.sys.Fs } {
+    let rows = rule_load_artifacts(workspace.clone())?
+    let hash = rule_source_hash_text(source.clone())
+    let out = Vec.new<RuleArtifactRow>()
+    let seen = false
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if row.hash == hash {
+                out.push(RuleArtifactRow {
+                    hash: hash.clone()
+                    name: name.clone()
+                    source: source.clone()
+                    approved: row.approved
+                })
+                seen = true
+            } else {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    if !seen {
+        out.push(RuleArtifactRow {
+            hash: hash.clone()
+            name: name.clone()
+            source: source.clone()
+            approved: false
+        })
+    }
+    rule_flush_artifacts(workspace, out)?
+    .Ok(hash)
+}
+
+/// One artifact by hash; an unknown hash is an error.
+pub fn rule_store_get(workspace: str, hash: str) -> Result<RuleArtifactRow, RuleError>
+    needs { std.sys.Fs } {
+    let rows = rule_load_artifacts(workspace)?
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if row.hash == hash {
+                return .Ok(row)
+            }
+        }
+        i += 1
+    }
+    .Err(rule_error("no such rule"))
+}
+
+/// Every artifact, in registration order.
+pub fn rule_store_list(workspace: str) -> Result<Vec<RuleArtifactRow>, RuleError>
+    needs { std.sys.Fs } {
+    rule_load_artifacts(workspace)
+}
+
+/// Grant or withdraw trust for one hash. An unknown hash is an error.
+pub fn rule_store_set_approval(
+    workspace: str,
+    hash: str,
+    approved: bool
+) -> Result<(), RuleError> needs { std.sys.Fs } {
+    let rows = rule_load_artifacts(workspace.clone())?
+    let out = Vec.new<RuleArtifactRow>()
+    let found = false
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if row.hash == hash {
+                out.push(RuleArtifactRow {
+                    hash: row.hash.clone()
+                    name: row.name.clone()
+                    source: row.source.clone()
+                    approved: approved
+                })
+                found = true
+            } else {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    if !found {
+        return .Err(rule_error("no such rule"))
+    }
+    rule_flush_artifacts(workspace, out)
+}
+
+/// Whether `hash` is currently approved. An absent hash is not approved.
+pub fn rule_store_is_approved(workspace: str, hash: str) -> Result<bool, RuleError>
+    needs { std.sys.Fs } {
+    let rows = rule_load_artifacts(workspace)?
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(row) {
+            if row.hash == hash {
+                return .Ok(row.approved)
+            }
+        }
+        i += 1
+    }
+    .Ok(false)
+}
+
+/// Append one audit record and return its sequence number (1-based within this
+/// rule's own stream).
+pub fn rule_store_append_audit(
+    workspace: str,
+    hash: str,
+    caller: str,
+    input_hash: str,
+    task_id: str,
+    task_hash: str,
+    duration_ns: i64,
+    outcome: str,
+    result_text: str
+) -> Result<u64, RuleError> needs { std.sys.Fs } {
+    let rows = rule_load_audits(workspace.clone())?
+    let prior: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(row) {
+            if row.hash == hash {
+                prior += 1
+            }
+        }
+        i += 1
+    }
+    let sequence = prior + 1
+    let all = Vec.new<RuleAuditRow>()
+    let k: u64 = 0
+    while k < rows.len() {
+        if rows.get_cloned(k) is .Some(row) {
+            all.push(row)
+        }
+        k += 1
+    }
+    all.push(RuleAuditRow {
+        sequence: sequence
+        hash: hash.clone()
+        caller: caller.clone()
+        input_hash: input_hash.clone()
+        task_id: task_id.clone()
+        task_hash: task_hash.clone()
+        duration_ns: duration_ns
+        outcome: outcome.clone()
+        result: result_text.clone()
+    })
+    let lines = Vec.new<str>()
+    let j: u64 = 0
+    while j < all.len() {
+        if all.get_view(j) is .Some(row) {
+            lines.push(std.json.encode(row))
+        }
+        j += 1
+    }
+    rule_write_lines(rule_store_audit_path(workspace), lines)?
+    .Ok(sequence)
+}
+
+/// The audit stream for one hash; an empty hash means the complete local log.
+pub fn rule_store_audits(
+    workspace: str,
+    hash: str
+) -> Result<Vec<RuleAuditRow>, RuleError> needs { std.sys.Fs } {
+    let rows = rule_load_audits(workspace)?
+    let out = Vec.new<RuleAuditRow>()
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_cloned(i) is .Some(row) {
+            if hash.is_empty() || row.hash == hash {
+                out.push(row)
+            }
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Test-only cleanup for one workspace: empty both logs, drop nothing else.
+pub fn rule_store_reset_workspace(workspace: str) -> Result<(), RuleError>
+    needs { std.sys.Fs } {
+    rule_store_init(workspace.clone())?
+    rule_write_lines(rule_store_rules_path(workspace.clone()), Vec.new<str>())?
+    rule_write_lines(rule_store_audit_path(workspace), Vec.new<str>())
+}
+
+// --- product-facing service (bankai/src/bankai/rules/service.gleam) ---
+//
+// Composes durable rule records with the pure isolated evaluator. It never
+// mutates a task: an optional task reference is serialized into an immutable
+// bounded input view only.
+
+/// Prepare the workspace storage before any service verb reads it.
+pub fn rule_svc_prepare(workspace: str) -> Result<(), RuleError> needs { std.sys.Fs } {
+    rule_store_init(workspace)
+}
+
+/// Register a rule, refusing artifacts past the bounded size limits, and report
+/// it as JSON: `{"hash","name","approved"}`.
+pub fn rule_svc_register(
+    workspace: str,
+    name: str,
+    source: str
+) -> Result<str, RuleError> needs { std.sys.Fs } {
+    rule_svc_prepare(workspace.clone())?
+    if name.len() > rule_max_name_chars || source.len() > rule_max_source_chars {
+        return .Err(rule_error("rule name or source exceeds the bounded artifact limit"))
+    }
+    let hash = rule_store_register(workspace, name.clone(), source)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("hash", hash)
+    w.field_str("name", name)
+    w.field_bool("approved", false)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// List every artifact as a JSON array of `{hash,name,approved}`.
+pub fn rule_svc_list(workspace: str) -> Result<str, RuleError> needs { std.sys.Fs } {
+    rule_svc_prepare(workspace.clone())?
+    let rows = rule_store_list(workspace)?
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(row) {
+            w.begin_object()
+            w.field_str("hash", row.hash.clone())
+            w.field_str("name", row.name.clone())
+            w.field_bool("approved", row.approved)
+            w.end_object()
+        }
+        i += 1
+    }
+    w.end_array()
+    .Ok(w.finish())
+}
+
+/// Show one artifact including its source and approval state.
+pub fn rule_svc_show(workspace: str, hash: str) -> Result<str, RuleError>
+    needs { std.sys.Fs } {
+    rule_svc_prepare(workspace.clone())?
+    let row = rule_store_get(workspace, hash.clone())?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("hash", hash)
+    w.field_str("name", row.name)
+    w.field_str("source", row.source)
+    w.field_bool("approved", row.approved)
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Approve a rule and return its refreshed JSON record.
+pub fn rule_svc_approve(workspace: str, hash: str) -> Result<str, RuleError>
+    needs { std.sys.Fs } {
+    rule_store_set_approval(workspace.clone(), hash.clone(), true)?
+    rule_svc_show(workspace, hash)
+}
+
+/// Withdraw approval and return the refreshed JSON record.
+pub fn rule_svc_revoke(workspace: str, hash: str) -> Result<str, RuleError>
+    needs { std.sys.Fs } {
+    rule_store_set_approval(workspace.clone(), hash.clone(), false)?
+    rule_svc_show(workspace, hash)
+}
+
+/// `options` accepts only `--caller <name>` and `--task <id>` pairs.
+pub fn rule_eval_options(args: Vec<str>) -> Result<RuleEvalArgs, RuleError> {
+    let caller = "cli"
+    let task_id: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args.get_view(i) is .Some(flag) {
+            if flag == "--caller" {
+                if i + 1 >= args.len() {
+                    return .Err(rule_error("rule eval accepts only --caller <name> and --task <id>"))
+                }
+                caller = args[i + 1].clone()
+                i += 1
+            } else {
+                if flag == "--task" {
+                    if i + 1 >= args.len() {
+                        return .Err(rule_error("rule eval accepts only --caller <name> and --task <id>"))
+                    }
+                    task_id = .Some(args[i + 1].clone())
+                    i += 1
+                } else {
+                    return .Err(rule_error("rule eval accepts only --caller <name> and --task <id>"))
+                }
+            }
+        }
+        i += 1
+    }
+    .Ok(RuleEvalArgs { caller: caller.clone(), task_id: task_id })
+}
+
+/// The immutable input view for one optional task id. With no task (`.None` or
+/// an empty id) the view is `{"version":1,"task":null}` and the reference and
+/// hash are empty.
+pub fn rule_task_view(
+    workspace: str,
+    task_id: Option<str>
+) -> Result<RuleTaskView, RuleError> needs { std.sys.Fs } {
+    let id: str = task_id.clone().unwrap_or("")
+    if id.is_empty() {
+        return .Ok(RuleTaskView {
+            input_json: "{\"version\":1,\"task\":null}"
+            task_ref: ""
+            task_hash: ""
+        })
+    }
+    {
+            let path = rule_store_task_db_path(workspace)
+            let s = bdb_open(path.clone()) catch {
+                std.sys.IoError { .. } => return .Err(rule_error("task store could not be opened: $path"))
+                blooddb.Error { .. } => return .Err(rule_error("task store could not be opened: $path"))
+            }
+            let found = bdb_get_task(s, id.clone()) catch {
+                std.sys.IoError { .. } => {
+                    bdb_close_quiet(s)
+                    return .Err(rule_error("task store could not be read: $id"))
+                }
+                blooddb.Error { .. } => {
+                    bdb_close_quiet(s)
+                    return .Err(rule_error("task store could not be read: $id"))
+                }
+                std.Malformed { .. } => {
+                    bdb_close_quiet(s)
+                    return .Err(rule_error("task store could not be read: $id"))
+                }
+                std.json.Bad { .. } => {
+                    bdb_close_quiet(s)
+                    return .Err(rule_error("task store could not be read: $id"))
+                }
+            }
+            bdb_close_quiet(s)
+            match found {
+                .None => .Err(rule_error("no such task: $id"))
+                .Some(task) => {
+                    let body = serde_task_to_json_string(task.clone())
+                    .Ok(RuleTaskView {
+                        input_json: "{\"version\":1,\"task\":${body}}"
+                        task_ref: id.clone()
+                        task_hash: bloodunison.hash_to_hex(task.content_hash)
+                    })
+                }
+            }
+    }
+}
+
+/// Persist an evaluation outcome and render the response JSON. A failed run is
+/// recorded with outcome `"error"` and still reported as an error.
+priv fn rule_persist_outcome(
+    workspace: str,
+    hash: str,
+    caller: str,
+    input_hash: str,
+    task_id: str,
+    task_hash: str,
+    duration_ns: i64,
+    move evaluated: Result<str, RuleError>
+) -> Result<str, RuleError> needs { std.sys.Fs } {
+    match evaluated {
+        .Ok(value) => {
+            let sequence = rule_store_append_audit(
+                workspace,
+                hash.clone(),
+                caller,
+                input_hash.clone(),
+                task_id,
+                task_hash,
+                duration_ns,
+                "ok",
+                value.clone()
+            )?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("hash", hash)
+            w.field_str("input_hash", input_hash)
+            w.field_str("result", value)
+            w.field_str("evidence", rule_witness("ok"))
+            w.field_i64("audit_sequence", sequence.to_i64())
+            w.end_object()
+            .Ok(w.finish())
+        }
+        .Err(message) => {
+            let _ = rule_store_append_audit(
+                workspace,
+                hash,
+                caller,
+                input_hash,
+                task_id,
+                task_hash,
+                duration_ns,
+                "error",
+                message.message.clone()
+            )?
+            .Err(rule_error(message.message.clone()))
+        }
+    }
+}
+
+/// Evaluate one rule against the optional task view, persist the outcome and
+/// report `{"hash","input_hash","result","evidence","audit_sequence"}`.
+pub fn rule_svc_evaluate(
+    workspace: str,
+    hash: str,
+    options: Vec<str>
+) -> Result<str, RuleError> needs { std.sys.Fs, std.sys.Clock } {
+    rule_svc_prepare(workspace.clone())?
+    let args = rule_eval_options(options)?
+    let row = rule_store_get(workspace.clone(), hash.clone())?
+    let view = rule_task_view(workspace.clone(), args.task_id.clone())?
+    let input_hash = rule_source_hash_text(view.input_json.clone())
+    let started = time_now()
+    let approved = rule_store_is_approved(workspace.clone(), hash.clone())?
+    let evaluated: Result<str, RuleError> = if approved {
+        rule_eval_source_with_input(row.source.clone(), view.input_json.clone())
+    } else {
+        .Err(rule_error("rule not approved (allow-list denied)"))
+    }
+    let duration_ns = time_now() - started
+    rule_persist_outcome(
+        workspace,
+        hash,
+        args.caller,
+        input_hash,
+        view.task_ref,
+        view.task_hash,
+        duration_ns,
+        evaluated
+    )
+}
+
+/// The audit stream as a JSON array; an empty hash selects the whole log.
+pub fn rule_svc_audits(workspace: str, hash: str) -> Result<str, RuleError>
+    needs { std.sys.Fs } {
+    rule_svc_prepare(workspace.clone())?
+    let rows = rule_store_audits(workspace, hash)?
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(row) {
+            w.begin_object()
+            w.field_i64("sequence", row.sequence.to_i64())
+            w.field_str("hash", row.hash.clone())
+            w.field_str("caller", row.caller.clone())
+            w.field_str("input_hash", row.input_hash.clone())
+            if row.task_id.is_empty() {
+                w.field_null("task_id")
+            } else {
+                w.field_str("task_id", row.task_id.clone())
+            }
+            if row.task_hash.is_empty() {
+                w.field_null("task_hash")
+            } else {
+                w.field_str("task_hash", row.task_hash.clone())
+            }
+            w.field_i64("duration_ns", row.duration_ns)
+            w.field_str("outcome", row.outcome.clone())
+            w.field_str("result", row.result.clone())
+            w.end_object()
+        }
+        i += 1
+    }
+    w.end_array()
+    .Ok(w.finish())
+}
+
+// --- metrics read side (bankai/src/bankai/metrics_view.gleam) ---
+//
+// PORT NOTE: the Gleam module read one Erlang ETS table the dependency wrote.
+// In Blood the metrics registry is a value (`bloodunison.MetRegistry`), so the
+// reader takes it and renders its snapshot rows as a JSON array of strings.
+// Empty when nothing has been recorded in that registry.
+
+pub fn rule_metrics_snapshot(reg: bloodunison.MetRegistry) -> str {
+    let rows = bloodunison.met_snapshot_rows(reg)
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.get_view(i) is .Some(row) {
+            w.str(row.clone())
+        }
+        i += 1
+    }
+    w.end_array()
+    w.finish()
+}
+
+// --- tests ---
+
+test "rule source hash is the 64-char SHA-256 hex of the source bytes" {
+    let h = rule_source_hash("(+ 1 2)")
+    let text = rule_hash_key(h)
+    assert text.len() == 64
+    assert text == rule_source_hash_text("(+ 1 2)")
+    assert rule_source_hash_text("(+ 1 2)") != rule_source_hash_text("(+ 1 3)")
+}
+
+test "register is arrival, approve is trust" {
+    let reg = rule_registry_new()
+    let h = rule_source_hash("(+ 1 2)")
+    let reg = rule_registry_register(reg, "adder", "(+ 1 2)")
+    assert rule_registry_count(reg) == 1
+    assert !rule_registry_is_approved(reg.clone(), h.clone())
+    match rule_eval(reg.clone(), h.clone()) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message == "rule not approved (allow-list denied)"
+    }
+    let reg = rule_registry_approve(reg, h.clone())
+    assert rule_registry_is_approved(reg.clone(), h.clone())
+    match rule_eval(reg.clone(), h.clone()) {
+        .Ok(v) => assert v == "3"
+        .Err(_) => assert false
+    }
+    let reg = rule_registry_revoke(reg, h.clone())
+    assert !rule_registry_is_approved(reg, h)
+}
+
+test "eval of an unknown hash reports no such rule" {
+    let reg = rule_registry_new()
+    match rule_eval(reg, rule_source_hash("(+ 1 2)")) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message == "no such rule"
+    }
+}
+
+test "eval of a malformed source comes back as an error, not a value" {
+    match rule_eval_source("(+ 1") {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.starts_with("parse error")
+    }
+}
+
+test "merge unions rules by hash but never propagates approvals" {
+    let a = rule_registry_new()
+    let b = rule_registry_new()
+    let ha = rule_source_hash("(+ 1 1)")
+    let hb = rule_source_hash("(+ 2 2)")
+    let a = rule_registry_register(a, "one", "(+ 1 1)")
+    let a = rule_registry_approve(a, ha.clone())
+    let b = rule_registry_register(b, "two", "(+ 2 2)")
+    let b = rule_registry_approve(b, hb.clone())
+    let merged = rule_registry_merge(a, b)
+    assert rule_registry_count(merged) == 2
+    assert rule_registry_is_approved(merged.clone(), ha)
+    assert !rule_registry_is_approved(merged, hb)
+}
+
+test "registering the same source twice keeps one entry and replaces the name" {
+    let reg = rule_registry_new()
+    let reg = rule_registry_register(reg, "first", "(+ 1 2)")
+    let reg = rule_registry_register(reg, "second", "(+ 1 2)")
+    assert rule_registry_count(reg) == 1
+    match rule_registry_lookup(reg, rule_source_hash("(+ 1 2)")) {
+        .Some(rec) => assert rec.name == "second"
+        .None => assert false
+    }
+}
+
+test "a rule source is applied as a unary lambda over a quoted input view" {
+    match rule_eval_source_with_input("(lam (x) (+ 1 2))", "{\"version\":1,\"task\":null}") {
+        .Ok(v) => assert v == "3"
+        .Err(_) => assert false
+    }
+}
+
+test "quote_text escapes backslash, quote, newline and carriage return" {
+    assert rule_quote_text("ab") == "\"ab\""
+    assert rule_quote_text("a\nb").contains("\\n")
+    assert rule_quote_text("a\\b").contains("\\\\")
+    assert rule_quote_text("a\"b").contains("\\\"")
+}
+
+test "witness line names the evidence kind and the verdict" {
+    assert rule_witness("ok") == "test:pass"
+    assert rule_witness("error") == "test:fail"
+}
+
+test "rule run_bounded evaluates a bare source and applies a view" {
+    match rule_run_bounded("(+ 2 3)", .None, rule_default_eval_timeout_ms) {
+        .Ok(v) => assert v == "5"
+        .Err(_) => assert false
+    }
+    match rule_run_isolated("(lam (x) 7)", .Some("{}")) {
+        .Ok(v) => assert v == "7"
+        .Err(_) => assert false
+    }
+}
+
+test "rule_store registers, lists, approves and revokes in one workspace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-rules-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let hash = rule_store_register(ws.clone(), "adder", "(+ 1 2)")?
+        assert hash.len() == 64
+        assert rule_store_list(ws.clone())?.len() == 1
+        assert !(rule_store_is_approved(ws.clone(), hash.clone())?)
+        rule_store_set_approval(ws.clone(), hash.clone(), true)?
+        assert rule_store_is_approved(ws.clone(), hash.clone())?
+        rule_store_set_approval(ws.clone(), hash.clone(), false)?
+        assert !(rule_store_is_approved(ws.clone(), hash.clone())?)
+        assert rule_store_get(ws.clone(), hash.clone())?.name == "adder"
+        assert rule_store_get(ws, "deadbeef").is_err()
+    }
+}
+
+test "rule re-registration keeps the approval flag and the audit sequence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-rules-re-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let hash = rule_store_register(ws.clone(), "adder", "(+ 1 2)")?
+        rule_store_set_approval(ws.clone(), hash.clone(), true)?
+        let again = rule_store_register(ws.clone(), "adder2", "(+ 1 2)")?
+        assert again == hash
+        assert rule_store_list(ws.clone())?.len() == 1
+        assert rule_store_get(ws.clone(), hash.clone())?.approved
+        let s1 = rule_store_append_audit(ws.clone(), hash.clone(), "cli", "ih", "", "", 5, "ok", "3")?
+        let s2 = rule_store_append_audit(ws.clone(), hash.clone(), "cli", "ih", "", "", 6, "ok", "4")?
+        assert s1 == 1
+        assert s2 == 2
+        assert rule_store_audits(ws.clone(), hash.clone())?.len() == 2
+        assert rule_store_audits(ws.clone(), "")?.len() == 2
+        assert rule_store_audits(ws.clone(), "other")?.len() == 0
+        rule_store_reset_workspace(ws.clone())?
+        assert rule_store_list(ws)?.len() == 0
+    }
+}
+
+test "rule_svc registers an unapproved artifact and evaluate denies it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-rules-svc-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let registered = rule_svc_register(ws.clone(), "answer", "(lam (view) 42)")?
+        let hash = rule_source_hash_text("(lam (view) 42)")
+        assert registered.contains("\"approved\":false")
+        assert registered.contains(hash.clone())
+        match rule_svc_evaluate(ws.clone(), hash.clone(), []) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "rule not approved (allow-list denied)"
+        }
+        let shown = rule_svc_approve(ws.clone(), hash.clone())?
+        assert shown.contains("\"approved\":true")
+        assert shown.contains("\"source\":\"(lam (view) 42)\"")
+        let out = rule_svc_evaluate(ws.clone(), hash.clone(), ["--caller", "tester"])?
+        assert out.contains("\"result\":\"42\"")
+        assert out.contains("\"evidence\":\"test:pass\"")
+        assert out.contains("\"audit_sequence\":2")
+        let audits = rule_svc_audits(ws.clone(), hash.clone())?
+        assert audits.contains("\"outcome\":\"error\"")
+        assert audits.contains("\"caller\":\"tester\"")
+        assert audits.contains("\"outcome\":\"ok\"")
+        assert audits.contains("\"task_id\":null")
+        assert rule_svc_list(ws)?.contains("\"name\":\"answer\"")
+    }
+}
+
+test "rule_svc_evaluate binds an immutable task view from the bdb store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-rules-task-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let task = bld_build(
+            "bk-r1",
+            "Rule target",
+            "read only",
+            TaskStatus.Open,
+            .None,
+            1,
+            10,
+            10,
+            []
+        )
+        {
+            let s = bdb_open(rule_store_task_db_path(ws.clone()))?
+            defer bdb_close_quiet(move s)
+            let _ = bdb_store_task(mut s, task.clone())?
+        }
+        let hash = rule_store_register(ws.clone(), "seven", "(lam (view) 7)")?
+        rule_store_set_approval(ws.clone(), hash.clone(), true)?
+        let out = rule_svc_evaluate(
+            ws.clone(),
+            hash.clone(),
+            ["--caller", "cli", "--task", "bk-r1"]
+        )?
+        assert out.contains("\"result\":\"7\"")
+        let input_hash = rule_source_hash_text(
+            "{\"version\":1,\"task\":${serde_task_to_json_string(task.clone())}}"
+        )
+        assert out.contains(input_hash)
+        assert rule_svc_evaluate(ws.clone(), hash, ["--task", "bk-missing"]).is_err()
+    }
+}
+
+test "rule_eval_options accepts only --caller and --task pairs" {
+    let ok = rule_eval_options(["--caller", "cli", "--task", "bk-1"])?
+    assert ok.caller == "cli"
+    assert ok.task_id == .Some("bk-1")
+    let bare = rule_eval_options([])?
+    assert bare.caller == "cli"
+    assert bare.task_id == .None
+    assert rule_eval_options(["--bogus", "x"]).is_err()
+    assert rule_eval_options(["--caller"]).is_err()
+}
+
+test "rule metrics snapshot renders recorded rows as a json array" {
+    let empty = bloodunison.met_new()
+    assert rule_metrics_snapshot(empty) == "[]"
+    let reg = bloodunison.met_new()
+    let reg = bloodunison.met_counter(reg, "rule_evals", 3)
+    let text = rule_metrics_snapshot(reg)
+    assert text.contains("rule_evals")
+    assert text.starts_with("[")
+    assert text.ends_with("]")
+}

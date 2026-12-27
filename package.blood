@@ -1,0 +1,11 @@
+Package {
+    name: "bloodbankai"
+    version: "0.1.0"
+    entry: "bloodbankai.main"
+    deps: [
+        Dep { name: "bloodunison", source: .Path { path: "../bloodunison" } }
+        Dep { name: "blooddb", source: .Path { path: "../BloodDB" }, caps: [.Env, .Stdio, .Fs, .Random, .Clock] }
+        Dep { name: "blas", source: .Blood }
+        Dep { name: "blas.cblas", source: .Blood, allow_ffi: true }
+    ]
+}

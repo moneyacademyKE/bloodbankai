@@ -53,6 +53,24 @@ bloodbankai formula presets
 | **Memory & Search** | `memory` (`remember`, `list`), `search`, `prime`, `onboard`, `stealth-path` |
 | **Governance & MCP** | `rule`, `gate`, `sync`, `compact`, `backup`, `mcp`, `llm` |
 
+## Gap Analysis vs. Main Competitors
+
+Honest comparison against **`gastownhall/beads` (`bd`)**, **`bankai`** (the BEAM/Gleam ancestor), and **Linear / GitHub Issues**:
+
+| Capability | `bloodbankai` (`v0.1.0`) | `gastownhall/beads` (`bd`) | `bankai` (BEAM/Gleam) | Linear / GitHub Issues |
+|---|---|---|---|---|
+| **Binary / Footprint** | `2.3 MB` single native `arm64` binary | Go binary + Dolt SQL server/store | Requires Erlang/OTP BEAM VM + Mnesia | Hosted SaaS / browser / REST+GraphQL |
+| **Storage & Versioning** | Single-file `.bdb` Format-2 (revisions, O(1) snapshots, branches, 3-way merge) | Dolt versioned SQL + `.beads/issues.jsonl` export | Mnesia + JSONL | Remote DB (no local branch/snapshot/merge) |
+| **Vector / Hybrid Search** | Built-in BM25 + Apple Accelerate AMX/NEON (`15.2×` speedup at `N=1,000 × 256`) | SQL / text filtering | AaronDB + BM25 | Hosted text search |
+| **Dependency Graph & `ready`** | First-class DAG, cycle refusal, policy-ordered `ready`, ASCII `tree`, `pipeline` | First-class DAG, `bd ready --json` | First-class DAG, `ready` | Flat/linked issues (limited transitive DAG) |
+| **Formulas & Molecules** | `.formula.toml` cook + `for_each` fan-out/barrier join, 4 presets, `pour`/`wisp`/`bond`/`squash` | Full mature Formulas/Molecules + `bd mol` | Basic wisps/templates | None |
+| **Trust / Governance / Gates** | Built-in signed trust policy, rules, approval gates, MCP | `AGENTS.md` + `beads-mcp` | Built-in | Org RBAC / PR reviews |
+| **Human-Friendly CLI** | Plain-text help (19 pages), `--human` cards, history diffs, `P0..P4`, `+2h`/`tomorrow`, prefix IDs | Mature human + JSON CLI | JSON-oriented CLI | Web UI first |
+| **Multi-User Remote Sync** | Local-first + replica trust/sync verbs (no hosted relay) | Dolt remotes (`bd dolt push`/`pull`) + team adoption | Local + sync verbs | Best-in-class hosted collaboration |
+| **Ecosystem Integrations** | MCP stdio + `prime`/`onboard` | Mature plugins (Claude Code, Codex, Cursor, Droid) | MCP stdio | Vast webhooks/CI/Slack/PR integrations |
+
+**Trade-off summary:** Pick `bloodbankai` when you want a zero-server, single-file `.bdb` task-memory mesh with native speed, Apple Accelerate vector search, signed governance gates, and Git-like branching/3-way merge right on disk. Pick **Beads (`bd`)** for multi-machine Dolt remote sync and broader agent-editor plugin adoption; pick **Linear / GitHub Issues** for cross-functional human teams and hosted CI/PR automation.
+
 ## Architecture
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map.

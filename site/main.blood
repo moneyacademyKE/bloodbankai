@@ -1,0 +1,259 @@
+/// Pure-Blood website for `bloodbankai` built with `anomalyco/blood-web`.
+namespace bloodbankai_site
+
+priv fn brand_mark(mut v: web.View<web.NoMsg>) {
+    v.svg("0 0 32 32") { v =>
+        v.class("wordmark__icon")
+        v.aria_hidden()
+        v.svg_line { v => v.attr("x1", "11"); v.attr("y1", "12"); v.attr("x2", "14.5"); v.attr("y2", "20"); v.attr("stroke", "#f59e0b"); v.attr("stroke-width", "2") }
+        v.svg_line { v => v.attr("x1", "21"); v.attr("y1", "12"); v.attr("x2", "17.5"); v.attr("y2", "20"); v.attr("stroke", "#34d399"); v.attr("stroke-width", "2") }
+        v.svg_line { v => v.attr("x1", "12"); v.attr("y1", "10"); v.attr("x2", "20"); v.attr("y2", "10"); v.attr("stroke", "currentColor"); v.attr("stroke-width", "2") }
+        v.svg_circle { v => v.attr("cx", "9"); v.attr("cy", "10"); v.attr("r", "3"); v.attr("fill", "#f59e0b") }
+        v.svg_circle { v => v.attr("cx", "23"); v.attr("cy", "10"); v.attr("r", "3"); v.attr("fill", "#34d399") }
+        v.svg_circle { v => v.attr("cx", "16"); v.attr("cy", "23"); v.attr("r", "3.5"); v.attr("fill", "#f59e0b") }
+    }
+}
+
+priv fn draw_cmd(cmd: str, mut v: web.View<web.NoMsg>) {
+    v.div { v =>
+        v.class("cmd")
+        v.code { v => v.text(cmd.clone()) }
+        v.button { v =>
+            v.type_attr("button")
+            v.class("cmd__btn")
+            v.client_copy(cmd, "Copied")
+            v.text("Copy")
+        }
+    }
+}
+
+priv fn draw_stat(val: str, lbl: str, mut v: web.View<web.NoMsg>) {
+    v.div { v =>
+        v.class("stat")
+        v.div { v => v.class("stat__val"); v.text(val) }
+        v.div { v => v.class("stat__lbl"); v.text(lbl) }
+    }
+}
+
+priv fn draw_card(title: str, body: str, mut v: web.View<web.NoMsg>) {
+    v.div { v =>
+        v.class("card")
+        v.h3 { v => v.text(title) }
+        v.p { v => v.text(body) }
+    }
+}
+
+priv fn draw_gap_row(dim: str, bb: str, bd: str, bk: str, ln: str, mut v: web.View<web.NoMsg>) {
+    v.tr { v =>
+        v.td { v => v.strong { v => v.text(dim) } }
+        v.td { v => v.text(bb) }
+        v.td { v => v.text(bd) }
+        v.td { v => v.text(bk) }
+        v.td { v => v.text(ln) }
+    }
+}
+
+priv fn draw_header(base: str, mut v: web.View<web.NoMsg>) {
+    v.header { v =>
+        v.class("header")
+        v.a("${base}/") { v =>
+            v.class("wordmark")
+            brand_mark(mut v)
+            v.span { v => v.text("bloodbankai") }
+        }
+        v.nav { v =>
+            v.class("nav")
+            v.a("https://github.com/moneyacademyKE/bloodbankai/releases/tag/v0.1.0") { v => v.text("v0.1.0 Release") }
+            v.a("https://github.com/moneyacademyKE/bloodbankai") { v => v.text("GitHub") }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("nav__btn")
+                v.client_theme_toggle()
+                v.text("Theme")
+            }
+        }
+    }
+}
+
+priv fn home_page(base: str, css_url: str, canonical: str) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("page")
+        draw_header(base.clone(), mut v)
+
+        v.section { v =>
+            v.class("hero")
+            v.div { v => v.class("eyebrow"); v.text("v0.1.0 · BloodDB Format-2 · Apple Accelerate AMX") }
+            v.h1 { v => v.text("Content-addressed task memory for agents, in one file.") }
+            v.p { v =>
+                v.class("hero__lead")
+                v.text("bloodbankai ports bankai to native Blood on top of BloodDB Format-2 (.bdb), bloodunison, and Apple Accelerate BLAS — combining Git-like branches/snapshots/3-way merge, Beads-inspired Formulas & Molecules, and a genuinely human-friendly CLI.")
+            }
+            v.div { v =>
+                v.class("cta-row")
+                v.a("https://github.com/moneyacademyKE/bloodbankai/releases/tag/v0.1.0") { v =>
+                    v.class("btn btn--primary")
+                    v.text("Download v0.1.0 (darwin-arm64)")
+                }
+                v.a("https://github.com/moneyacademyKE/bloodbankai") { v =>
+                    v.class("btn")
+                    v.text("View Source")
+                }
+            }
+        }
+
+        v.section { v =>
+            v.class("stats")
+            draw_stat("2.3 MB", "Native Mach-O arm64 binary", mut v)
+            draw_stat("752 / 752", "Workspace tests passing", mut v)
+            draw_stat("15.2x AMX", "Apple Accelerate vector speedup", mut v)
+            draw_stat("19 pages", "Plain-text per-verb help", mut v)
+        }
+
+        v.div { v =>
+            v.class("tabs")
+            v.attr("role", "tablist")
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bb", "overview", true); v.text("Overview") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bb", "workflows", false); v.text("Formulas & Molecules") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bb", "gap", false); v.text("Gap Analysis") }
+            v.button { v => v.type_attr("button"); v.class("tab"); v.client_tab("bb", "cli", false); v.text("Human CLI") }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bb", "overview", true)
+            v.h2 { v => v.text("Why bloodbankai") }
+            v.div { v =>
+                v.class("grid-2")
+                draw_card("Single-file BloodDB Format-2", "Revision history, O(1) snapshots, branches, per-document diffs, and 3-way field merge with zero server process.", mut v)
+                draw_card("Apple Accelerate vector search", "blas.cblas delivers 15.2x speedup at N=1,000 x 256 (19 us) and 7.5x at N=10,000 (253 us).", mut v)
+                draw_card("Signed governance & gates", "Built-in trust policies, rules, approval gates, cycle-refusing DAG edges, and stdio MCP integration.", mut v)
+                draw_card("Briefing & memory", "prime, onboard, stealth-path, and persistent recalled memories keep long-running agents grounded.", mut v)
+            }
+            v.div { v => v.class("pipeline"); v.text("bk-3446 P0 [ ] open  Fix parser race  just now  #core   |   lint [done] -> test [active] -> certify [open]") }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bb", "workflows", false)
+            v.h2 { v => v.text("Beads-inspired Formulas & Molecules") }
+            v.p { v => v.text("Declarative .formula.toml recipes cooked into validated task DAGs with for_each fan-out and barrier joins.") }
+            v.div { v =>
+                v.class("grid-2")
+                draw_card("4 built-in presets", "release-ceremony, class-of-defect-repair, parallel-port-wave, and health-patrol ready out of the box.", mut v)
+                draw_card("mol pour & mol wisp", "Pour persistent molecules or spin up ephemeral wisp molecules with human TTLs (30m, 2h, 7d).", mut v)
+                draw_card("mol bond (cycle-gated)", "Dynamically attach a sub-molecule onto any target task while refusing dependency cycles.", mut v)
+                draw_card("mol squash", "Collapse a finished molecule into one summary task + memory insight while preserving full .bdb history.", mut v)
+            }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bb", "gap", false)
+            v.h2 { v => v.text("Gap analysis vs. main competitors") }
+            v.p { v => v.text("Pick bloodbankai for a zero-server, single-file .bdb mesh with native speed, Accelerate vector search, and 3-way merge. Pick Beads (bd) for Dolt remote sync and broader IDE plugins; pick Linear/GitHub Issues for human team collaboration.") }
+            v.div { v =>
+                v.class("table-wrap")
+                v.table { v =>
+                    v.thead { v =>
+                        v.tr { v =>
+                            v.th { v => v.text("Capability") }
+                            v.th { v => v.text("bloodbankai") }
+                            v.th { v => v.text("beads (bd)") }
+                            v.th { v => v.text("bankai (BEAM)") }
+                            v.th { v => v.text("Linear / GH") }
+                        }
+                    }
+                    v.tbody { v =>
+                        draw_gap_row("Footprint", "2.3 MB native arm64", "Go + Dolt SQL", "BEAM + Mnesia", "Hosted SaaS", mut v)
+                        draw_gap_row("Branch / Merge", "Single-file .bdb v2", "Dolt SQL + JSONL", "Mnesia + JSONL", "None", mut v)
+                        draw_gap_row("Vector Search", "BM25 + AMX (15.2x)", "SQL/text filter", "AaronDB + BM25", "Hosted search", mut v)
+                        draw_gap_row("Formulas / Mols", "TOML + for_each + ops", "Full mature", "Basic templates", "None", mut v)
+                        draw_gap_row("Governance", "Trust, rules, gates", "AGENTS.md + MCP", "Built-in", "RBAC / PRs", mut v)
+                        draw_gap_row("Remote Sync", "Local + sync verbs", "Dolt push/pull", "Local + sync", "Best-in-class", mut v)
+                        draw_gap_row("Integrations", "MCP + prime/onboard", "Wide IDE plugins", "MCP stdio", "Vast webhooks", mut v)
+                    }
+                }
+            }
+        }
+
+        v.section { v =>
+            v.class("panel")
+            v.client_tab_panel("bb", "cli", false)
+            v.h2 { v => v.text("Human-friendly CLI quick start") }
+            draw_cmd("bloodbankai --help", mut v)
+            draw_cmd("bloodbankai create \"Fix parser race\" --bug --priority P0 --label core", mut v)
+            draw_cmd("bloodbankai list --human", mut v)
+            draw_cmd("bloodbankai show 3446", mut v)
+            draw_cmd("bloodbankai pipeline && bloodbankai prime", mut v)
+            draw_cmd("bloodbankai formula presets", mut v)
+        }
+
+        v.footer { v =>
+            v.class("footer")
+            v.span { v => v.text("Built with Blood v0.0.23 + blood-web (0 KB WASM, ~3.3 KiB JS).") }
+            v.a("https://github.com/moneyacademyKE/bloodbankai") { v => v.text("github.com/moneyacademyKE/bloodbankai") }
+        }
+    }
+
+    let h = web.Head.new("bloodbankai — content-addressed task memory for agents")
+    h.description = "Native Blood task-memory mesh on BloodDB Format-2 with Apple Accelerate vector search, Formulas & Molecules, and a human-friendly CLI."
+    h.canonical = canonical.clone()
+    h.theme_init = true
+    h.stylesheet(css_url)
+    h.favicon_svg("${base}/favicon.svg")
+    web.Document.from_view(move h, v)
+}
+
+priv fn not_found_page(base: str, css_url: str) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("page")
+        draw_header(base.clone(), mut v)
+        v.section { v =>
+            v.class("hero")
+            v.h1 { v => v.text("404") }
+            v.p { v => v.class("hero__lead"); v.text("That page does not exist.") }
+            v.a("${base}/") { v => v.class("btn btn--primary"); v.text("Back home") }
+        }
+    }
+    let h = web.Head.new("Not found — bloodbankai")
+    h.robots = "noindex"
+    h.stylesheet(css_url)
+    let d = web.Document.from_view(move h, v)
+    d.in_sitemap = false
+    d
+}
+
+priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0].clone() } else { "dist" }
+    let base = "/bloodbankai"
+
+    let site = web_build.Site.for_subpath(out_dir, base)
+    site.origin = "https://moneyacademyke.github.io"
+    site.public_dir = "public"
+    site.runtime_file = "/tmp/blood-web/js/blood-dom.min.js"
+
+    let css_url = site.add_asset("styles.css", "styles.css")?
+    site.add_page("/", home_page(base, css_url, site.canonical("/")))
+    site.add_page("/404.html", not_found_page(base, css_url))
+    site.add_raw(".nojekyll", "")
+    site.add_raw("llms.txt", "# bloodbankai\n\nContent-addressed task-memory mesh for agents in native Blood (2.3 MB arm64, 752/752 tests passing).\n")
+
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("bloodbankai site build failed: $e")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

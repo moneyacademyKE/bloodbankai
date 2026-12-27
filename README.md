@@ -1,5 +1,7 @@
 # bloodbankai
 
+**[Live Website (BloodHeroUI Wasm)](https://moneyacademyke.github.io/bloodbankai/)** · **[Release v0.1.0](https://github.com/moneyacademyKE/bloodbankai/releases/tag/v0.1.0)** · **[Architecture](docs/ARCHITECTURE.md)** · **[Changelog](CHANGELOG.md)**
+
 Content-addressed task-memory mesh for agents — ported from [`bankai`](https://github.com/moneyacademyKE/bankai) to native **Blood (`v0.0.23`)**, backed by [`BloodDB`](https://github.com/0xkernveil/BloodDB) (single-file `.bdb` Format-2 versioned database), [`bloodunison`](https://github.com/moneyacademyKE/bloodunison), and **Apple Accelerate AMX/NEON** (`blas` + `blas.cblas`).
 
 ## Highlights

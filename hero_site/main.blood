@@ -1,0 +1,305 @@
+namespace bloodbankai_hero
+
+@derive(Copy)
+priv enum Msg {
+    SelectTab(hero.Navigation)
+    ToggleTheme
+    CycleStatusFilter
+    ToggleDetail(u64)
+    OpenQuickstart
+    CloseQuickstart
+    DismissToast
+    CopyNotice
+}
+
+priv struct Model {
+    theme: hero.theme.Theme
+    dark: bool = true
+    tab: u64 = 0u64
+    status_filter: u64 = 0u64
+    detail_open: bool = false
+    modal_open: bool = false
+    toast_seq: u64 = 0u64
+    toast_title: str = ""
+    toast_detail: str = ""
+}
+
+priv fn mk_font(points: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: points, face: face, explicit_face: true }
+}
+
+priv fn heading_st(mut v: ui.View<Msg>, t: hero.theme.Theme, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(hero.ink(t.foreground)), font: mk_font(size, ui.FACE_BOLD) })
+}
+
+priv fn muted_st(mut v: ui.View<Msg>, t: hero.theme.Theme, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(hero.ink(t.muted)), font: mk_font(size, ui.FACE_REGULAR) })
+}
+
+priv fn accent_st(mut v: ui.View<Msg>, t: hero.theme.Theme, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(hero.ink(t.accent)), font: mk_font(size, ui.FACE_BOLD) })
+}
+
+priv fn draw_stat_card(mut v: ui.View<Msg>, key: str, value: str, label: str, sub: str, pct: f32, t: hero.theme.Theme) {
+    hero.card(mut v, key, t, hero.Card { padding: 14.0, gap: 6.0 }) { mut v =>
+        let vs = accent_st(mut v, t, 22.0)
+        let ls = heading_st(mut v, t, 12.0)
+        let ss = muted_st(mut v, t, 11.0)
+        v.text("${key}-v", value, vs)
+        v.text("${key}-l", label, ls)
+        v.text("${key}-s", sub, ss)
+        hero.meter(mut v, "${key}-m", "", pct, t, hero.Progress { width: 160.0, height: 5.0, show_value: false, color: .Accent })
+    }
+}
+
+priv fn draw_row(mut v: ui.View<Msg>, key: str, left: str, mid: str, right: str, t: hero.theme.Theme, header: bool) {
+    let fg = if header { t.accent } else { t.foreground }
+    let bg = if header { t.surface_secondary } else { t.surface }
+    let face = if header { ui.FACE_BOLD } else { ui.FACE_MEDIUM }
+    let st = v.style(ui.Style {
+        bg: .Some(hero.ink(bg))
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let lst = v.style(ui.Style { color: .Some(hero.ink(fg)), font: mk_font(12.0, face) })
+    let mst = muted_st(mut v, t, 12.0)
+    v.row(key, ui.Box { style: st, w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+        v.col("${key}-lc", ui.Box { w: .Fixed(165.0) }) { mut v => v.text("${key}-lt", left, lst) }
+        v.col("${key}-mc", ui.Box { w: .Fixed(225.0) }) { mut v => v.text("${key}-mt", mid, if header { lst } else { mst }) }
+        v.col("${key}-rc", ui.Box { w: .Fill }) { mut v => v.text("${key}-rt", right, if header { lst } else { mst }) }
+    }
+}
+
+priv fn draw_case_tab(mut v: ui.View<Msg>, t: hero.theme.Theme) {
+    v.col("tab-case", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        v.row("stats", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+            draw_stat_card(mut v, "s1", "2.3 MB", "Native arm64 Binary", "Zero Dolt/SQL/BEAM server", 0.96, t)
+            draw_stat_card(mut v, "s2", "752 / 752", "Workspace Tests", "0 failed · 0 skipped · 0 refused", 1.0, t)
+            draw_stat_card(mut v, "s3", "15.2x AMX", "Apple Accelerate", "19 us @ N=1,000 x 256", 0.92, t)
+            draw_stat_card(mut v, "s4", "19 pages", "Plain-Text Help", "Never JSON-wrapped", 1.0, t)
+        }
+        hero.card(mut v, "case-card", t, hero.Card { padding: 18.0, gap: 10.0 }) { mut v =>
+            let hs = heading_st(mut v, t, 14.0)
+            let bs = muted_st(mut v, t, 13.0)
+            v.text("case-t", "One .bdb file replaces Dolt, Mnesia, and AaronDB vector search", hs)
+            v.text_box("case-b", "Every task edit, snapshot, branch, 3-way merge, formula pour, wisp expiry, and recalled memory lives inside a single versioned BloodDB Format-2 database — searched at Apple Accelerate AMX speeds and governed by signed trust policies.", .Fill, .Hug, bs)
+            hero.separator(mut v, "csep", .Horizontal, t)
+            hero.alert(mut v, "case-alert", t, hero.Alert {
+                title: "Honest positioning vs. Beads (bd) and Linear"
+                description: "Beads wins on multi-machine Dolt remote sync and broader IDE plugins. Linear/GitHub Issues win on hosted team collaboration. bloodbankai wins when you want zero-server, single-file .bdb durability, 15.2x AMX vector search, signed approval gates, and human-friendly CLI speed."
+                color: .Accent
+            }, .None)
+        }
+    }
+}
+
+priv fn draw_mols_tab(s: Model, mut v: ui.View<Msg>, t: hero.theme.Theme) {
+    v.col("tab-mols", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        draw_row(mut v, "mh", "Operation", "Module / Seam", "What it guarantees", t, true)
+        draw_row(mut v, "m1", "formula cook", "formula.blood", "TOML .formula.toml + for_each fan-out & barrier join", t, false)
+        draw_row(mut v, "m2", "formula presets", "formula_presets.blood", "release-ceremony, class-of-defect-repair, parallel-port-wave, health-patrol", t, false)
+        draw_row(mut v, "m3", "mol pour", "mol_ops.blood", "Idempotent persistent molecule instantiation with provenance", t, false)
+        draw_row(mut v, "m4", "mol wisp", "mol_ops.blood", "Ephemeral scratch molecule burned cleanly by wisp_gc", t, false)
+        draw_row(mut v, "m5", "mol bond", "mol_ops.blood", "Attaches sub-molecule as Blocks edge, cycle-gated via gph_would_cycle", t, false)
+        draw_row(mut v, "m6", "mol squash", "mol_ops.blood", "Collapses into 1 summary task + memory insight; .bdb history intact", t, false)
+        hero.disclosure(mut v, "mol-disc", "Pipeline & DAG Guard Example", s.detail_open, t, hero.Disclosure { height: 70.0 }, Msg.ToggleDetail(0u64)) { mut v =>
+            let ds = muted_st(mut v, t, 12.0)
+            v.col("pipe-box", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("mp1", "build [done]  ->  deploy__0 [active], deploy__1 [active]  ->  notify [blocked]", ds)
+                v.text("mp2", "Re-bonding refuses cycles before writing any edge to bankai.bdb.", ds)
+            }
+        }
+    }
+}
+
+priv fn draw_gap_tab(mut v: ui.View<Msg>, t: hero.theme.Theme) {
+    v.col("tab-gap", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        draw_row(mut v, "gh", "Capability", "bloodbankai (v0.1.0)", "beads (bd)  |  bankai  |  Linear", t, true)
+        draw_row(mut v, "g1", "Footprint", "2.3 MB native arm64", "Go + Dolt  |  BEAM+Mnesia  |  SaaS", t, false)
+        draw_row(mut v, "g2", "Branch / Merge", "Single-file .bdb v2", "Dolt SQL  |  Mnesia+JSONL  |  None", t, false)
+        draw_row(mut v, "g3", "Vector Search", "BM25 + AMX (15.2x)", "Text/SQL  |  AaronDB  |  Hosted", t, false)
+        draw_row(mut v, "g4", "Formulas / Mols", "TOML + for_each + ops", "Full mature  |  Basic  |  None", t, false)
+        draw_row(mut v, "g5", "Governance", "Trust, rules, gates", "AGENTS+MCP  |  Built-in  |  RBAC", t, false)
+        draw_row(mut v, "g6", "Remote Sync", "Local + sync verbs", "Dolt push/pull  |  Local  |  Best", t, false)
+        draw_row(mut v, "g7", "Human CLI", "P0..P4, +2h, prefix IDs", "Mature CLI  |  JSON  |  Web UI", t, false)
+    }
+}
+
+priv fn draw_cli_tab(s: Model, mut v: ui.View<Msg>, t: hero.theme.Theme) {
+    let filter_name = match s.status_filter % 3u64 {
+        0u64 => "all"
+        1u64 => "open"
+        _ => "in_progress"
+    }
+    let sample_row = match s.status_filter % 3u64 {
+        0u64 => "bk-3446 P0 [ ] open  Fix parser race  just now  #core  |  bk-7a12 P1 [~] in_progress  Wire AMX scorer  2m ago"
+        1u64 => "bk-3446 P0 [ ] open  Fix parser race  just now  #core"
+        _ => "bk-7a12 P1 [~] in_progress  Wire AMX scorer  2m ago  #perf"
+    }
+    v.col("tab-cli", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        hero.card(mut v, "cli-card", t, hero.Card { padding: 16.0, gap: 10.0 }) { mut v =>
+            let hs = heading_st(mut v, t, 13.0)
+            let ds = muted_st(mut v, t, 12.0)
+            v.row("flt-row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("flt-lbl", "Live --human task view simulator (filter: ${filter_name})", hs)
+                hero.button(mut v, "flt-btn", "Cycle Filter", t, hero.Button { variant: .Secondary, size: .Sm, icon: .Some(.ArrowRight) }, Msg.CycleStatusFilter)
+            }
+            v.text_box("flt-sample", sample_row, .Fill, .Hug, ds)
+            hero.separator(mut v, "hsep", .Horizontal, t)
+            v.text("c-b1", "$ bloodbankai create \"Fix parser race\" --bug --priority P0 --label core", ds)
+            v.text("c-b2", "$ bloodbankai show 3446   |   list --human   |   pipeline   |   prime   |   help merge", ds)
+            v.row("cli-actions", ui.Box { gap: 10.0 }) { mut v =>
+                hero.button(mut v, "btn-qs", "Open Quick Start", t, hero.Button { variant: .Primary, icon: .Some(.Download) }, Msg.OpenQuickstart)
+                hero.button(mut v, "btn-copy", "Copy Create Command", t, hero.Button { variant: .Secondary, icon: .Some(.Copy) }, Msg.CopyNotice)
+                hero.kbd(mut v, "k-hint", "v0.1.0", t)
+            }
+        }
+    }
+}
+
+priv fn draw(s: Model, mut v: ui.View<Msg>) {
+    let t = s.theme
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        hero.page(mut v, "page", t) { mut v =>
+            v.scroll("scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(28.0, 22.0) }) { mut v =>
+                v.col("shell", ui.Box { w: .Fixed(920.0), gap: 16.0 }) { mut v =>
+                    v.row("topbar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.row("brand", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                            hero.hero_icon(mut v, "logo", .GitBranch, 22.0, t.accent, "bloodbankai")
+                            let ts = heading_st(mut v, t, 20.0)
+                            v.text("brand-t", "bloodbankai", ts)
+                            hero.chip(mut v, "vchip", "v0.1.0", t, hero.Chip { color: .Accent, size: .Sm })
+                            hero.chip(mut v, "bchip", "BloodHeroUI", t, hero.Chip { color: .Success, size: .Sm })
+                        }
+                        v.row("toggles", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                            hero.switch(mut v, "theme-sw", if s.dark { "Dark" } else { "Light" }, s.dark, t, hero.Choice { size: .Sm }, Msg.ToggleTheme)
+                            hero.button(mut v, "top-dl", "Install v0.1.0", t, hero.Button { variant: .Primary, size: .Sm, icon: .Some(.Download) }, Msg.OpenQuickstart)
+                        }
+                    }
+                    let sub = muted_st(mut v, t, 14.0)
+                    v.text_box("subtitle", "Content-addressed task-memory mesh for agents on BloodDB Format-2, Apple Accelerate AMX, Formulas/Molecules & human CLI.", .Fill, .Hug, sub)
+                    hero.tabs(mut v, "tabs", [
+                        hero.Item { key: "case", label: "Case & Metrics" }
+                        hero.Item { key: "mols", label: "Formulas & Molecules" }
+                        hero.Item { key: "gap", label: "Competitor Gap" }
+                        hero.Item { key: "cli", label: "Human CLI Lab" }
+                    ], s.tab, t, hero.Tabs { secondary: true }, Msg.SelectTab)
+                    match s.tab {
+                        0u64 => draw_case_tab(mut v, t)
+                        1u64 => draw_mols_tab(s, mut v, t)
+                        2u64 => draw_gap_tab(mut v, t)
+                        _ => draw_cli_tab(s, mut v, t)
+                    }
+                    hero.separator(mut v, "ftr-sep", .Horizontal, t)
+                    v.row("ftr", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                        let fs = muted_st(mut v, t, 11.0)
+                        v.text("ftr-l", "Built with Blood v0.0.23 + BloodHeroUI v0.1.6  ·  github.com/moneyacademyKE/bloodbankai", fs)
+                        v.row("ftr-badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            hero.progress_circle(mut v, "test-ring", "Tests", 1.0, t, hero.ProgressCircle { size: 22.0, thickness: 3.0, color: .Success })
+                            v.text("ftr-r", "752/752 passing", fs)
+                        }
+                    }
+                }
+            }
+        }
+        if s.modal_open {
+            hero.modal(mut v, "qs-modal", "Install bloodbankai v0.1.0", t, hero.Panel { width: 540.0, header_icon: .Some(.Download) }, Msg.CloseQuickstart) { mut v =>
+                let ms = muted_st(mut v, t, 12.0)
+                v.col("mbody", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    v.text("m1", "Release: github.com/moneyacademyKE/bloodbankai/releases/tag/v0.1.0", ms)
+                    v.text("m2", "Binary: bloodbankai-v0.1.0-darwin-arm64 (2.3 MB Mach-O arm64)", ms)
+                    v.text("m3", "Quick start: bloodbankai init && bloodbankai create \"Ship it\" --priority P0", ms)
+                    v.row("mbtns", ui.Box { gap: 8.0 }) { mut v =>
+                        hero.button(mut v, "mcopy", "Copy Command", t, hero.Button { variant: .Primary, size: .Sm, icon: .Some(.Copy) }, Msg.CopyNotice)
+                        hero.button(mut v, "mclose", "Close", t, hero.Button { variant: .Secondary, size: .Sm }, Msg.CloseQuickstart)
+                    }
+                }
+            }
+        }
+        if s.toast_seq > 0u64 {
+            hero.toast(mut v, hero.Toast {
+                key: "t-${s.toast_seq}"
+                title: s.toast_title.clone()
+                detail: s.toast_detail.clone()
+                color: .Success
+            }, t, Msg.DismissToast)
+        }
+    }
+}
+
+priv fn on(mut s: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .SelectTab(nav) => { s.tab = nav.focus(mut cmds) }
+        .ToggleTheme => {
+            s.dark = !s.dark
+            let app: hero.theme.Appearance = if s.dark { .Dark } else { .Light }
+            s.theme = hero.theme.Theme.skin(app, .Amber)
+        }
+        .CycleStatusFilter => { s.status_filter = s.status_filter + 1u64 }
+        .ToggleDetail(_) => { s.detail_open = !s.detail_open }
+        .OpenQuickstart => { s.modal_open = true }
+        .CloseQuickstart => { s.modal_open = false }
+        .DismissToast => { s.toast_seq = 0u64 }
+        .CopyNotice => {
+            s.toast_seq = s.toast_seq + 1u64
+            s.toast_title = "Command ready"
+            s.toast_detail = "bloodbankai create \"Fix parser race\" --bug --priority P0"
+        }
+    }
+}
+
+/// Launch the BloodHeroUI desktop showcase for bloodbankai.
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let model = Model { theme: hero.theme.Theme.skin(.Dark, .Amber) }
+        ui.app.run("bloodbankai — BloodHeroUI", 1020.0, 680.0, move model, draw, on)
+    }
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) { on(mut s, move msg, mut cmds) }
+}
+
+test "bloodbankai_hero: renders all tabs, theme toggle, filter, modal, and toast workflows" {
+    let model = Model { theme: hero.theme.Theme.skin(.Dark, .Amber) }
+    let w = ui.Scene.open<Msg>(128u64, 1020.0, 680.0)
+    let sh = ui.Window.headless(.Dark)
+    let cmds = ui.Cmds.new<Msg>()
+
+    let _ = w.step(model, mut sh, ui.OutlineText {})
+    assert model.dark && model.tab == 0u64 && !model.modal_open
+    assert w.a11y_count() > 0u64
+
+    on(mut model, Msg.SelectTab(hero.Navigation { index: 1u64, target: ui.Id.none(), from_key: false }), mut cmds)
+    assert model.tab == 1u64
+    on(mut model, Msg.ToggleDetail(0u64), mut cmds)
+    assert model.detail_open
+    let _ = w.step(model, mut sh, ui.OutlineText {})
+
+    on(mut model, Msg.SelectTab(hero.Navigation { index: 2u64, target: ui.Id.none(), from_key: false }), mut cmds)
+    assert model.tab == 2u64
+    let _ = w.step(model, mut sh, ui.OutlineText {})
+
+    on(mut model, Msg.SelectTab(hero.Navigation { index: 3u64, target: ui.Id.none(), from_key: false }), mut cmds)
+    assert model.tab == 3u64
+    on(mut model, Msg.CycleStatusFilter, mut cmds)
+    assert model.status_filter == 1u64
+    let _ = w.step(model, mut sh, ui.OutlineText {})
+
+    on(mut model, Msg.ToggleTheme, mut cmds)
+    assert !model.dark && !model.theme.is_dark()
+    let _ = w.step(model, mut sh, ui.OutlineText {})
+
+    on(mut model, Msg.OpenQuickstart, mut cmds)
+    assert model.modal_open
+    let _ = w.step(model, mut sh, ui.OutlineText {})
+
+    on(mut model, Msg.CopyNotice, mut cmds)
+    assert model.toast_seq == 1u64
+    let _ = w.step(model, mut sh, ui.OutlineText {})
+
+    on(mut model, Msg.CloseQuickstart, mut cmds)
+    on(mut model, Msg.DismissToast, mut cmds)
+    assert !model.modal_open && model.toast_seq == 0u64
+}

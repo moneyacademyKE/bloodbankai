@@ -1,0 +1,183 @@
+namespace bloodbankai
+
+// ── `import` — id-preserving bulk import of task records ───────────────────
+//
+// One task per JSONL line, in the same record shape `export --format json`
+// and the old bankai `tasks.jsonl` use. Each record keeps its own `id`; the
+// content hash is re-derived by `bdb_admit` on the way into the store, so a
+// record from another writer is admitted on its content, never on its claim.
+//
+// Refusals are per record, never whole-file: one malformed line does not throw
+// away 800 good ones. The summary names every refused record with its error.
+//
+// Re-importing the same file is a no-op: a record whose id and content hash
+// already match the store is counted as `unchanged`, not rewritten as a new
+// revision.
+
+/// Parsed argv for the import verb.
+pub struct imp_Args {
+    pub path: str
+    pub dry_run: bool
+}
+
+pub fn imp_parse_args(args: Vec<str>) -> Result<imp_Args, BcliError> {
+    let path = ""
+    let dry_run = false
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        if tok == "--dry-run" {
+            dry_run = true
+        } else if tok.starts_with("--") {
+            return .Err(bcli_err("import: unknown flag ${tok}"))
+        } else if path.is_empty() {
+            path = tok
+        } else {
+            return .Err(bcli_err("import takes exactly one JSONL file path"))
+        }
+        i += 1
+    }
+    if path.is_empty() {
+        return .Err(bcli_err("usage: import <tasks.jsonl> [--dry-run]"))
+    }
+    .Ok(imp_Args { path: path, dry_run: dry_run })
+}
+
+/// Import one JSONL file into the workspace store. Returns the JSON summary
+/// body (`imported`, `unchanged`, `failed`, `dry_run`, `errors`).
+pub fn imp_run(workspace: str, args: Vec<str>) -> Result<str, BcliError> needs { std.sys.Fs } {
+    let parsed = imp_parse_args(args)?
+    let path = parsed.path.clone()
+    let body = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Err(bcli_err("could not read ${path}"))
+        std.Malformed { .. } => return .Err(bcli_err("${path} is not valid UTF-8 text"))
+    }
+    let lines = bsync_jsonl_lines(body)
+    if !parsed.dry_run {
+        match bsync_ensure_dir(workspace.clone()) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(bcli_err(bsync_error_message(e)))
+        }
+    }
+    let ws_present = if parsed.dry_run {
+        std.sys.Fs.exists(workspace.clone()) catch { std.sys.IoError { .. } => false }
+    } else {
+        true
+    }
+    let errors = Vec.new<str>()
+    let imported: u64 = 0
+    let unchanged: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let record_no = i + 1
+        let line = lines[i].clone()
+        match serde_task_from_json_string(line) {
+            .Ok(task) => {
+                let same = false
+                let lookup_failed = false
+                if ws_present {
+                    match bcli_find_task(workspace.clone(), task.id.clone()) {
+                        .Ok(found) => {
+                            if found is .Some(old) {
+                                if bloodunison.hash_equal(old.content_hash, task.content_hash) {
+                                    same = true
+                                }
+                            }
+                        }
+                        .Err(e) => {
+                            errors.push("record ${record_no}: ${e.message.clone()}")
+                            lookup_failed = true
+                        }
+                    }
+                }
+                if lookup_failed {
+                    ()
+                } else if same {
+                    unchanged += 1
+                } else if parsed.dry_run {
+                    imported += 1
+                } else {
+                    match bcli_store_task(workspace.clone(), task.clone()) {
+                        .Ok(_) => imported += 1
+                        .Err(e) => errors.push("record ${record_no}: ${e.message.clone()}")
+                    }
+                }
+            }
+            .Err(msg) => errors.push("record ${record_no}: ${msg}")
+        }
+        i += 1
+    }
+    let fields = Vec.new<(str, str)>()
+    fields.push(bcli_field("path", path.clone()))
+    fields.push(bcli_field_raw("dry_run", bcli_json_bool(parsed.dry_run)))
+    fields.push(bcli_field_raw("imported", bcli_json_u64(imported)))
+    fields.push(bcli_field_raw("unchanged", bcli_json_u64(unchanged)))
+    fields.push(bcli_field_raw("failed", bcli_json_u64(errors.len())))
+    fields.push(bcli_field_raw("errors", bcli_str_array(errors.clone())))
+    .Ok(bcli_obj(fields))
+}
+
+test "imp import keeps ids and skips a re-import" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-imp-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let task = bld_build_full(
+            "bk-keep",
+            "kept id",
+            "body",
+            TaskStatus.Open,
+            .None,
+            1,
+            10,
+            10,
+            [],
+            ["imp"],
+            .None,
+            TaskKind.DefaultTask
+        )
+        let line = serde_task_to_json_string(task.clone())
+        let path = std.path.join(ws.clone(), "in.jsonl")
+        let body = "${line}\n"
+        let _ = std.sys.write_text(path.clone(), body)?
+        let first = imp_run(ws.clone(), [path.clone()])?
+        assert first.contains("\"imported\":1")
+        let found = bcli_find_task(ws.clone(), "bk-keep")?
+        assert found.is_some()
+        let second = imp_run(ws.clone(), [path.clone()])?
+        assert second.contains("\"imported\":0")
+        assert second.contains("\"unchanged\":1")
+    }
+}
+
+test "imp import refuses a bad record without dropping the good ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bbk-imp-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { std.sys.IoError { .. } => () } }
+        let ws = dir.path()
+        let task = bld_build_full(
+            "bk-good",
+            "good",
+            "",
+            TaskStatus.Open,
+            .None,
+            1,
+            10,
+            10,
+            [],
+            [],
+            .None,
+            TaskKind.DefaultTask
+        )
+        let line = serde_task_to_json_string(task)
+        let path = std.path.join(ws.clone(), "in.jsonl")
+        let _ = std.sys.write_text(path.clone(), "${line}\n{\"id\":\"bk-bad\"}\n")?
+        let out = imp_run(ws.clone(), [path.clone()])?
+        assert out.contains("\"imported\":1")
+        assert out.contains("\"failed\":1")
+        assert bcli_find_task(ws.clone(), "bk-good")?.is_some()
+        assert bcli_find_task(ws.clone(), "bk-bad")?.is_none()
+    }
+}

@@ -45,6 +45,7 @@ pub fn hlp_verbs() -> Vec<str> {
     out.push("rule")
     out.push("gate")
     out.push("mcp")
+    out.push("import")
     out
 }
 
@@ -118,6 +119,7 @@ pub fn hlp_overview() -> str {
     lines.push("  dep add <id> <target>   typed relation: blocks, parent_child, duplicates")
     lines.push("  prime                   one-screen briefing: counts, ready ids, memories")
     lines.push("  onboard                 paste-ready AGENTS.md section for a repo")
+    lines.push("  import <file.jsonl>     id-preserving bulk import of task records")
     lines.push("")
     lines.push("BRANCHES & SNAPSHOTS")
     lines.push("  branch create <name>    fork the store, optionally from a snapshot")
@@ -577,6 +579,28 @@ priv fn hlp_mcp() -> str {
     )
 }
 
+priv fn hlp_import() -> str {
+    hlp_page(
+        "import — id-preserving bulk import of task records",
+        ["bloodbankai import <tasks.jsonl> [--dry-run]"],
+        ["--dry-run   parse and report what would change; write nothing"],
+        [
+            "- One task per JSONL line, in the same record shape export --format",
+            "  json writes and bankai's tasks.jsonl used.",
+            "- Every record keeps its own id; the content hash is re-derived on",
+            "  the way into the store, never trusted from the file.",
+            "- A refused record is named with its number and error; the rest of",
+            "  the file still imports.",
+            "- Re-importing a record whose id and content hash already match the",
+            "  store counts it as unchanged and writes no new revision."
+        ],
+        [
+            "bloodbankai import ~/bankai/.bankai/tasks.jsonl --dry-run",
+            "bloodbankai import ~/bankai/.bankai/tasks.jsonl"
+        ]
+    )
+}
+
 // ── one verb's page ────────────────────────────────────────────────────────
 
 /// The help page for one verb, or `.None` when this CLI does not own it.
@@ -604,6 +628,7 @@ pub fn hlp_verb(verb: str) -> Option<str> {
         "rule" => .Some(hlp_rule())
         "gate" => .Some(hlp_gate())
         "mcp" => .Some(hlp_mcp())
+        "import" => .Some(hlp_import())
         _ => .None
     }
 }
@@ -701,7 +726,7 @@ test "hlp_overview groups every verb under its declared section" {
     assert text.contains("GOVERNANCE & MCP")
     assert text.contains("bloodbankai help <verb>")
     let verbs = hlp_verbs()
-    assert verbs.len() == 19
+    assert verbs.len() == 20
     let i: u64 = 0
     while i < verbs.len() {
         if verbs.get_cloned(i) is .Some(verb) {
@@ -737,7 +762,7 @@ test "hlp_verb answers a page for every known verb and refuses the rest" {
 
 test "every page is plain text with copy-pasteable examples, never a JSON envelope" {
     let pages = hlp_all_pages()
-    assert pages.len() == 20
+    assert pages.len() == 21
     let i: u64 = 0
     while i < pages.len() {
         if pages.get_cloned(i) is .Some(page) {

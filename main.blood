@@ -2055,6 +2055,8 @@ pub fn bcli_run(workspace: str, args: Vec<str>, now: i64) -> Result<str, BcliErr
             .Ok(_) => .Ok(bcli_field("initialized", "bankai workspace at ${workspace}").1)
             .Err(e) => .Err(bcli_err(bsync_error_message(e)))
         }
+    } else if verb == "import" {
+        imp_run(workspace, rest)
     } else if verb == "create" {
         let parsed = bcli_parse_create_args(rest)?
         let task = bcli_create_cmd(workspace, parsed, now)?

@@ -32,6 +32,7 @@ namespace bloodbankai
 pub fn bdisp_is_main_verb(verb: str) -> bool {
     match verb {
         "init"
+        | "import"
         | "create"
         | "list"
         | "ready"
